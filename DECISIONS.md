@@ -115,6 +115,8 @@ so behavior is predictable and testable.
   *Why:* an element is either delivered to a live client or stays in the list —
   never lost ("can't undo a revealed write", Lecture 4).
 
+- **D2e — Timer structure:** `tokio_util::time::DelayQueue`. Supports removing a
+  waiter's timer when it is served or cancelled, keeping removal eager (consistent with D2a).
 <!-- Template:
 ## D#: [title]
 - **Status:** decided / open
