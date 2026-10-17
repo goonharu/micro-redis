@@ -117,6 +117,22 @@ so behavior is predictable and testable.
 
 - **D2e — Timer structure:** `tokio_util::time::DelayQueue`. Supports removing a
   waiter's timer when it is served or cancelled, keeping removal eager (consistent with D2a).
+
+## D3: RESP parsing and input safety
+- **Status:** decided
+- **D3a — Parser:** `tokio_util::codec` Decoder + Encoder (tokio-util already a dependency
+  via D2e). The Decoder returns a frame when complete, or "need more bytes" otherwise.
+- **D3b — Accepted input:** arrays of bulk strings only (no inline commands).
+  Malformed RESP → reply `-ERR Protocol error: …` then close the connection, because the
+  byte stream can no longer be resynchronized. Command-level errors (unknown command,
+  arity, WRONGTYPE) keep the connection open.
+- **D3c — Limits:** never pre-allocate from a client-declared length; bulk strings
+  ≤ 512 MB and arrays ≤ 1,048,576 elements (Redis defaults). Over the limit → protocol error.
+- **D3d — No panics:** the parser returns `Result` everywhere; Clippy denies
+  `unwrap`/`expect` outside tests (Lecture 1: must run indefinitely, the Internet is wild).
+- **D3e — Binary safety:** keys and values are `Bytes`, not `String`; command names
+  matched case-insensitively as ASCII.
+- **Linearizability impact:** none. Parsing happens before a command reaches an actor.
 <!-- Template:
 ## D#: [title]
 - **Status:** decided / open
