@@ -81,6 +81,40 @@ so behavior is predictable and testable.
   (RESP errors, unknown command, arity, SELECT rules S1–S3, BLPOP key count/timeout S4);
   the actor handles state-dependent errors (e.g. WRONGTYPE).
 
+## D2: Blocking commands (BLPOP / BRPOP)
+- **Status:** decided
+- **Summary:** Each DB actor owns its blocked clients ("waiters") alongside its data,
+  so serving, timing out, and cleaning up waiters all happen inside one sequential actor.
+
+- **D2a — Waiter storage:** a waiter table (WaiterId → keys, side, deadline, reply
+  oneshot) plus a FIFO queue of WaiterIds per key. WaiterId = connection id (a connection
+  has at most one waiter). **Eager removal:** when a waiter is served, times out, or
+  cancels, its id is removed from all of its ≤ 5 key queues immediately.
+  *Why:* no stale ids accumulate; the server must run indefinitely (Lecture 1).
+
+- **D2b — Serving order:** a PUSH completes fully, its reply is the list length after the
+  push (before serving), then in the same actor step waiters on that key are served in
+  FIFO order while the list is non-empty. Popping the last element deletes the key
+  (empty lists never exist). BLPOP on a key holding a string → WRONGTYPE immediately.
+  Only pushes wake waiters. *Why:* matches real Redis.
+  *Linearization:* within the step, PUSH then each served BLPOP in FIFO order; every
+  served BLPOP was sent before and replied after, so each point lies in its interval.
+
+- **D2c — Timeouts:** enforced by the actor. It tracks each waiter's deadline and wakes
+  when the earliest passes, then removes the waiter and replies `*-1`. Timeout 0 = forever.
+  *Why:* one authority decides both "served" and "timed out", so they cannot race;
+  matches real Redis.
+  *Linearization:* a timeout fires only while the waiter is unserved, so all its keys are
+  empty at that instant; that instant is the linearization point.
+
+- **D2d — Disconnects:** while blocked, the connection task also watches the socket;
+  on EOF it sends Cancel(conn id) and the actor removes the waiter. If a PUSH reaches the
+  actor before the Cancel, the send to the dead waiter fails and returns the value; the
+  actor restores it to the same end of the list and tries the next waiter. A late
+  Cancel for an already-removed waiter is ignored.
+  *Why:* an element is either delivered to a live client or stays in the list —
+  never lost ("can't undo a revealed write", Lecture 4).
+
 <!-- Template:
 ## D#: [title]
 - **Status:** decided / open
