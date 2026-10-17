@@ -1,0 +1,43 @@
+# ===== Rust =====
+# Build output
+/target/
+# rustfmt backup files
+**/*.rs.bk
+# Debug symbols (mostly Windows, harmless to keep here)
+*.pdb
+# NOTE: Cargo.lock is intentionally NOT ignored.
+# This is a binary (server), so committing the lockfile gives reproducible builds.
+
+# ===== macOS =====
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+Icon?
+.Spotlight-V100
+.Trashes
+.fseventsd
+.DocumentRevisions-V100
+.TemporaryItems
+.VolumeIcon.icns
+.com.apple.timemachine.donotpresent
+
+# ===== Editors / IDEs =====
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# ===== Claude Code (local only) =====
+CLAUDE.md
+.claude/
+
+# ===== Local env & secrets =====
+.env
+.env.*
+
+# ===== Profiling / debugging leftovers =====
+flamegraph.svg
+perf.data*
+*.profraw
