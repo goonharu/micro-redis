@@ -55,7 +55,31 @@ so behavior is predictable and testable.
   A pipelined command after a blocked BLPOP waits for it, matching real Redis.
 
 ## Architecture Decisions
-_Added during Phase 1 (D1–D6)._
+## D1: State ownership — one actor per database
+- **Status:** decided
+- **Options considered:** A) one global lock B) one lock per DB
+  C) single actor owning all DBs D) sharded per-key locks E) one actor per DB (B + C)
+- **Chosen:** E — 16 actor tasks, one per DB, spawned at startup. Each actor exclusively
+  owns its DB's data and blocked-client waiters and processes its mailbox sequentially.
+  Connection tasks send commands over an mpsc channel with a oneshot channel for the reply.
+  SELECT swaps which actor's Sender the connection holds.
+- **Why:** Implements Lecture 4's "single sequential server via a queue" directly,
+  sharded by DB, which Lecture 4 permits because DBs are independent. No locks anywhere.
+  Parallelism across DBs. Performance differences vs B are negligible (network dominates).
+- **Linearizability impact:** Each actor executes commands one at a time, so each DB is
+  linearizable; the linearization point is when the actor executes the command, which lies
+  between request and reply. No command spans DBs, so by locality (Herlihy & Wing)
+  the whole service is linearizable.
+- **Trade-off accepted:** More moving parts than B; BLPOP timeouts need care (see D2).
+- - **D1a — Mailbox:** bounded mpsc, capacity 1024. Idiomatic in tokio (backpressure).
+  Each connection has at most one in-flight command (it awaits the reply before sending
+  the next, even when pipelined), and blocked BLPOPs are stored in actor state, not the
+  mailbox — so occupancy ≤ connected clients; the bound is a safety net.
+- **D1b — PING:** answered by the connection task; never sent to an actor
+  (stateless, exempt from linearizability).
+- **D1c — Validation split:** connection task handles everything that needs no data
+  (RESP errors, unknown command, arity, SELECT rules S1–S3, BLPOP key count/timeout S4);
+  the actor handles state-dependent errors (e.g. WRONGTYPE).
 
 <!-- Template:
 ## D#: [title]
