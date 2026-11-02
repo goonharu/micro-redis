@@ -36,7 +36,8 @@ case-insensitive. Anything else is `-ERR unknown command ...`.
 
 ## 2. Quick start
 
-Requires a Rust toolchain (edition 2024).
+Requires Rust 1.88 or newer (edition 2024; the core uses let-chains).
+Check with `rustc --version`; `rustup update` if older.
 
 ```sh
 cargo build --release
