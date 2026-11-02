@@ -148,6 +148,19 @@ so behavior is predictable and testable.
   that client. This is linearizable (an operation that never got a response may count as
   having happened) and matches real Redis. D2d's guarantee still holds: an element is never
   handed to a client already known to be gone.
+- **D2k — Very long timeouts (BUG-001):** `DelayQueue` panics beyond its maximum (~795 days),
+  which would kill the DB actor. The shell schedules `min(deadline, now + DelayQueue max)`;
+  if the timer fires before the real deadline, the core's `time_out()` already returns
+  "not yet", and the shell re-arms for the remainder. Exact Redis behavior, no panic.
+  A test blocks with a timeout above the limit and checks the DB keeps working.
+- **D2l — Re-scan keys when serving (BUG-002):** a waiter's earlier keys can change type
+  while it waits. When serving a waiter, the core re-runs that waiter's key scan in argument
+  order, exactly as a fresh BLPOP would (D2g): if an earlier key now holds a non-list, the
+  waiter gets `WRONGTYPE` and is removed, the element stays, and the next waiter is tried.
+  This restores linearizability (a sequential BLPOP after the SET must answer WRONGTYPE).
+  *When* the WRONGTYPE is sent must match real Redis 8 exactly — at the SET that changes the
+  type, or only at a later push — verified against a live Redis before implementing. If
+  Redis answers at SET time, D2b's "only pushes wake waiters" is amended accordingly.
 
 ## D3: RESP parsing and input safety
 - **Status:** decided
@@ -184,6 +197,10 @@ so behavior is predictable and testable.
   no reply, connection continues (as Redis).
 - **D3j — No array pre-allocation:** never `Vec::with_capacity(declared_count)`; initial
   capacity is capped small (e.g. 16) and grows as bulk strings actually arrive (D3c).
+- **D3k — Redis-exact integers and messages (BUG-004, BUG-005):** integers in RESP lengths
+  (`*<n>`, `$<n>`) and in SELECT are parsed as strictly as Redis's `string2ll` (no leading
+  zeros, no `-0`, no `+`), so `SELECT 007`, `*01`, `$04` are rejected like in Redis. The
+  unknown-command error matches Redis 8's exact wording, with the name capped at 128 bytes.
 - **Linearizability impact:** none. Parsing happens before a command reaches an actor.
 
 ## D4: Client handling
@@ -203,14 +220,22 @@ so behavior is predictable and testable.
   task also reads the socket so it can detect EOF (→ `Cancel`, D2d). Frames that arrive
   meanwhile are queued (max 1024) and processed in order after the blocking reply (S5).
   When the queue is full, the task stops reading; TCP backpressure slows the client.
-  While paused, disconnects are detected late, but D2d's failed-send path still prevents
-  element loss. A protocol error while blocked is queued as a marker in its position; when
+  *Corrected by D4f:* pausing is replaced, because a paused connection's reply channel
+  stays open, so D2d's failed-send path does NOT catch its disconnect (BUG-003). A protocol error while blocked is queued as a marker in its position; when
   reached, the error is sent and the connection closed, preserving reply order (real Redis
   likewise ignores a blocked client's input until it is unblocked).
 - **D4d — Flags:** parsed with `clap`. `--port` (default 6379, per spec) and `--bind`
   (default `127.0.0.1`, as real Redis; use `--bind 0.0.0.0` for multi-machine demos).
 - **D4e — Shutdown:** Ctrl+C terminates the process immediately. The spec requires no
   persistence, so a graceful-shutdown path would protect nothing.
+- **D4f — No unwatched blocked clients (BUG-003):** a blocked connection never stops
+  watching its socket. After a protocol error while blocked, it keeps reading and discards
+  the bytes (they are meaningless; the connection closes after the error reply), so EOF is
+  still seen. If the queue of commands sent while blocked would exceed 1024, the client is
+  disconnected (close-then-check, then Cancel, as D2j), like Redis dropping clients that
+  exceed its input-buffer limit. So an element is never handed to an unwatched client.
+- **D4g — Small fixes (audit nits):** the crate version is `1.0.0` (so `--version` matches
+  the tag); "address already in use" gets a clear message naming the port and `--port`.
 - **Linearizability impact:** none beyond D1/D2. Commands from one connection are still
   sent to the actor one at a time, in order; queued frames don't reach an actor until the
   blocking command has replied.
@@ -226,7 +251,7 @@ so behavior is predictable and testable.
 - **D5b — Test layers:** (1) codec unit tests — every RESP type, frames split at every
   byte, garbage, oversized lengths (D3c); (2) core unit tests — every command rule and
   edge case; (3) integration tests in `tests/` — real server on port 0 (OS picks a free
-  port, so tests run in parallel), driven by the `redis` crate and raw bytes: SELECT rules
+  port, so tests run in parallel), driven by raw RESP bytes over TCP: SELECT rules
   (S1–S3), pipelining (S5), disconnect while blocked (D2d), client cap (D4a);
   (4) concurrency tests — many clients at once, checked via recorded histories (D5c).
 - **D5c — Checking linearizability:** concurrent tests record Lecture 4–style histories
@@ -270,6 +295,11 @@ so behavior is predictable and testable.
   branches; no force-pushes; graded version tagged `1.0.0` on `main`.
 - **D7b — Logging:** `tracing` + `tracing-subscriber` (tokio ecosystem standard; log levels,
   quiet by default, verbose with `RUST_LOG=debug`), over plain `eprintln!`.
+- **D7c — Tester agent:** an independent tester (Opus, `tester/`, local-only) audits against
+  the assignment and writes `BUGS.md` (untracked); it can edit nothing else and cannot use
+  git write commands. The builder fixes bugs on `fix/` branches with bug IDs in commits.
+  After the 2026-11-02 audit fixes pass the tester's re-check, tag `1.0.0` moves to the
+  fixed commit (done by Goon, carefully, since the tag was already pushed).
 
 <!-- Template:
 ## D#: [title]
