@@ -24,7 +24,7 @@ pub(crate) async fn handle(id: u64, stream: TcpStream, dbs: Arc<[DbHandle]>) {
                 let reply = match session.step(&args) {
                     Step::Reply(frame) => frame,
                     Step::Data(command) => match dbs.get(session.db()) {
-                        Some(db) => actor::call(db, command).await.unwrap_or_else(|| {
+                        Some(db) => actor::call(db, id, command).await.unwrap_or_else(|| {
                             error!(id, db = session.db(), "DB actor is gone");
                             Frame::Error("ERR internal error: database unavailable".into())
                         }),

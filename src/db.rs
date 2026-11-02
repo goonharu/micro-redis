@@ -1,13 +1,26 @@
-//! The synchronous `Db` core (D5a): data and every command rule, with no
-//! sockets, tasks or clocks. The async actor (milestone 4) is a thin shell
-//! around [`Db::execute`].
+//! The synchronous `Db` core (D5a): data, blocked clients ("waiters") and
+//! every command rule, with no sockets, tasks or clocks. The async actor is a
+//! thin shell around [`Db::execute`], [`Db::time_out`] and [`Db::cancel`].
+//!
+//! Replies go out on oneshot channels. Sending on a oneshot is synchronous
+//! and fails (handing the value back) when the client is gone, so the core
+//! itself can apply D2d: an element is delivered to a live client or put back
+//! in the list, never lost.
 
 use std::collections::{HashMap, VecDeque};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use tokio::sync::oneshot;
 
 use crate::resp::Frame;
+
+/// Identifies a client; the connection id (D4a). Also the waiter id: a
+/// connection has at most one waiter (D2a).
+pub type ClientId = u64;
+
+/// Where a command's reply goes.
+pub type ReplySender = oneshot::Sender<Frame>;
 
 /// What a key holds (D6b). New types (`Set`, `Hash`) can join this enum.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,30 +40,60 @@ pub enum Command {
     Exists { keys: Vec<Bytes> },
     /// LPUSH / RPUSH with at least one value.
     Push { key: Bytes, side: Side, values: Vec<Bytes> },
+    /// BLPOP / BRPOP with 1–5 keys (S4). `timeout: None` waits forever
+    /// (a timeout of 0, D2c).
+    BlockingPop { keys: Vec<Bytes>, side: Side, timeout: Option<Duration> },
 }
 
-/// Which end of a list a command works on. Shared by pushes now and by
-/// BLPOP / BRPOP later.
+/// Which end of a list a command works on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Side {
     Left,
     Right,
 }
 
-/// What executing a command produced. An enum so milestone 6 can add
-/// "blocked" and "also serve these waiters" without changing callers.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Outcome {
-    Reply(Frame),
+/// What the actor shell must do with its timers after one core call (D2e).
+/// Stops are applied before the start.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct TimerChanges {
+    /// A waiter was added with a finite deadline: start its timer.
+    pub start: Option<(ClientId, Instant)>,
+    /// Waiters removed in this call (served, or found dead): stop their timers.
+    pub stop: Vec<ClientId>,
+}
+
+/// One blocked client (D2a).
+#[derive(Debug)]
+struct Waiter {
+    /// Distinct keys, in argument order.
+    keys: Vec<Bytes>,
+    side: Side,
+    /// `None` = wait forever.
+    deadline: Option<Instant>,
+    reply: ReplySender,
+}
+
+/// `[key, value]`: the reply of a successful BLPOP / BRPOP.
+fn popped_frame(key: &Bytes, value: &Bytes) -> Frame {
+    Frame::Array(vec![Frame::Bulk(key.clone()), Frame::Bulk(value.clone())])
 }
 
 /// Error text for an operation against the wrong kind of value.
 pub const WRONGTYPE: &str = "WRONGTYPE Operation against a key holding the wrong kind of value";
 
-/// One database: key → value.
+/// One database: data plus its blocked clients (D1, D2a).
+///
+/// Invariants, checked by the tests after every step:
+/// - no list is empty (D2b);
+/// - a client id is in a key's queue exactly when it is in `waiters` with that
+///   key, and no queue is empty (eager removal, D2a);
+/// - a key with waiters holds no elements (they would have been served).
 #[derive(Debug, Default)]
 pub struct Db {
     data: HashMap<Bytes, Value>,
+    waiters: HashMap<ClientId, Waiter>,
+    /// FIFO of waiting clients per key.
+    queues: HashMap<Bytes, VecDeque<ClientId>>,
 }
 
 impl Db {
@@ -58,17 +101,214 @@ impl Db {
         Self::default()
     }
 
-    /// Run one command. `now` is a parameter, not a clock read, so timeout
-    /// behavior stays deterministic in tests (D5a, D5d). Plain GET/SET/EXISTS
-    /// ignore it; blocking commands will use it.
-    pub fn execute(&mut self, command: Command, _now: Instant) -> Outcome {
-        let reply = match command {
+    /// Run one command for `client` and answer on `reply` — now, or later if
+    /// the command blocks. `now` is a parameter, not a clock read, so timeout
+    /// behavior stays deterministic in tests (D5a, D5d).
+    pub fn execute(
+        &mut self,
+        client: ClientId,
+        command: Command,
+        reply: ReplySender,
+        now: Instant,
+    ) -> TimerChanges {
+        let frame = match command {
             Command::Get { key } => self.get(&key),
             Command::Set { key, value } => self.set(key, value),
             Command::Exists { keys } => self.exists(&keys),
-            Command::Push { key, side, values } => self.push(key, side, values),
+            Command::Push { key, side, values } => {
+                return self.push_and_serve(key, side, values, reply);
+            }
+            Command::BlockingPop { keys, side, timeout } => {
+                return self.blocking_pop(client, keys, side, timeout, reply, now);
+            }
         };
-        Outcome::Reply(reply)
+        // The client may have disconnected meanwhile; nothing to undo for
+        // commands that hand out no list element.
+        let _ = reply.send(frame);
+        TimerChanges::default()
+    }
+
+    /// The timer of `client` fired (D2c). If it is still waiting and its
+    /// deadline has passed, it gets `*-1` and is removed. Returns whether it
+    /// timed out; a stale or early timer changes nothing.
+    pub fn time_out(&mut self, client: ClientId, now: Instant) -> bool {
+        // Only an unserved waiter can time out, so all its keys are empty
+        // right now: this instant is its linearization point (D2c).
+        let due = self
+            .waiters
+            .get(&client)
+            .and_then(|waiter| waiter.deadline)
+            .is_some_and(|deadline| deadline <= now);
+        if !due {
+            return false;
+        }
+        if let Some(waiter) = self.remove_waiter(client) {
+            // Nothing was handed out, so a failed send loses nothing.
+            let _ = waiter.reply.send(Frame::NullArray);
+        }
+        true
+    }
+
+    /// `client` disconnected while blocked (D2d): remove its waiter. A late
+    /// cancel, for a waiter already served or timed out, is ignored.
+    /// Returns whether a waiter was removed.
+    pub fn cancel(&mut self, client: ClientId) -> bool {
+        self.remove_waiter(client).is_some()
+    }
+
+    /// PUSH, reply with the length after the push, then serve that key's
+    /// waiters (D2b).
+    fn push_and_serve(
+        &mut self,
+        key: Bytes,
+        side: Side,
+        values: Vec<Bytes>,
+        reply: ReplySender,
+    ) -> TimerChanges {
+        let frame = self.push(key.clone(), side, values);
+        let pushed = matches!(frame, Frame::Integer(_));
+        let _ = reply.send(frame);
+        if !pushed {
+            // WRONGTYPE (or an empty push): only a successful push wakes waiters.
+            return TimerChanges::default();
+        }
+        TimerChanges { start: None, stop: self.serve(&key) }
+    }
+
+    /// Serve `key`'s waiters in FIFO order while its list has elements
+    /// (D2b). A waiter whose client is gone gets nothing: the element goes
+    /// back to the same end and the next waiter is tried (D2d). Every waiter
+    /// handled here is removed; their ids are returned so their timers stop.
+    fn serve(&mut self, key: &Bytes) -> Vec<ClientId> {
+        let mut removed = Vec::new();
+        while let Some(client) = self.queues.get(key).and_then(|queue| queue.front().copied()) {
+            let Some(side) = self.waiters.get(&client).map(|waiter| waiter.side) else {
+                // Cannot happen (eager removal, D2a); drop a stale id defensively.
+                self.unqueue(client, key);
+                continue;
+            };
+            let Some(value) = self.pop(key, side) else {
+                break; // the list is empty (or no list at all)
+            };
+            let Some(waiter) = self.remove_waiter(client) else {
+                self.restore(key, side, value);
+                break;
+            };
+            removed.push(client);
+            if waiter.reply.send(popped_frame(key, &value)).is_err() {
+                self.restore(key, side, value);
+            }
+        }
+        removed
+    }
+
+    /// BLPOP / BRPOP: pop now if a key has elements, otherwise block (D2a–D2c).
+    fn blocking_pop(
+        &mut self,
+        client: ClientId,
+        keys: Vec<Bytes>,
+        side: Side,
+        timeout: Option<Duration>,
+        reply: ReplySender,
+        now: Instant,
+    ) -> TimerChanges {
+        if keys.is_empty() {
+            // The parser guarantees 1–5 keys (S4); a keyless waiter could
+            // never be served.
+            let _ = reply.send(Frame::Error("ERR internal error: blocking pop without keys".into()));
+            return TimerChanges::default();
+        }
+        // Keys in argument order: the first existing key decides (D2g).
+        for key in &keys {
+            match self.data.get(key) {
+                None => continue,
+                Some(Value::String(_)) => {
+                    let _ = reply.send(Frame::Error(WRONGTYPE.into()));
+                    return TimerChanges::default();
+                }
+                Some(Value::List(_)) => {
+                    if let Some(value) = self.pop(key, side)
+                        && reply.send(popped_frame(key, &value)).is_err()
+                    {
+                        // The caller never saw a reply: undo the pop (D2f).
+                        self.restore(key, side, value);
+                    }
+                    return TimerChanges::default();
+                }
+            }
+        }
+        // Nothing to pop: block. A second wait by the same client replaces
+        // the first (D2i).
+        let replaced = self.remove_waiter(client).is_some();
+        let mut distinct: Vec<Bytes> = Vec::with_capacity(keys.len());
+        for key in keys {
+            if !distinct.contains(&key) {
+                distinct.push(key);
+            }
+        }
+        for key in &distinct {
+            self.queues.entry(key.clone()).or_default().push_back(client);
+        }
+        // A deadline too far away to represent means forever (D2h).
+        let deadline = timeout.and_then(|timeout| now.checked_add(timeout));
+        self.waiters.insert(client, Waiter { keys: distinct, side, deadline, reply });
+        TimerChanges {
+            start: deadline.map(|deadline| (client, deadline)),
+            stop: if replaced { vec![client] } else { Vec::new() },
+        }
+    }
+
+    /// Remove `client`'s waiter from the table and from every key queue it is
+    /// in (eager removal, D2a).
+    fn remove_waiter(&mut self, client: ClientId) -> Option<Waiter> {
+        let waiter = self.waiters.remove(&client)?;
+        for key in &waiter.keys {
+            self.unqueue(client, key);
+        }
+        Some(waiter)
+    }
+
+    /// Take `client` out of `key`'s queue, dropping the queue once empty.
+    fn unqueue(&mut self, client: ClientId, key: &Bytes) {
+        if let Some(queue) = self.queues.get_mut(key) {
+            // An id appears at most once per queue; a served waiter is at the
+            // front, so this is usually O(1).
+            if let Some(index) = queue.iter().position(|&id| id == client) {
+                queue.remove(index);
+            }
+            if queue.is_empty() {
+                self.queues.remove(key);
+            }
+        }
+    }
+
+    /// Pop one element from `side` of the list at `key`, deleting the key
+    /// when the list becomes empty (D2b). `None` if there is no list.
+    fn pop(&mut self, key: &Bytes, side: Side) -> Option<Bytes> {
+        let Some(Value::List(list)) = self.data.get_mut(key) else {
+            return None;
+        };
+        let value = match side {
+            Side::Left => list.pop_front(),
+            Side::Right => list.pop_back(),
+        };
+        if list.is_empty() {
+            self.data.remove(key);
+        }
+        value
+    }
+
+    /// Put an undelivered element back where it was popped from (D2d).
+    /// Called in the same step as the pop, so the key holds a list or nothing.
+    fn restore(&mut self, key: &Bytes, side: Side, value: Bytes) {
+        if let Value::List(list) =
+            self.data.entry(key.clone()).or_insert_with(|| Value::List(VecDeque::new()))
+        {
+            match side {
+                Side::Left => list.push_front(value),
+                Side::Right => list.push_back(value),
+            }
+        }
     }
 
     fn get(&self, key: &Bytes) -> Frame {
@@ -114,6 +354,9 @@ impl Db {
 }
 
 #[cfg(test)]
+mod blocking_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -122,8 +365,10 @@ mod tests {
     }
 
     fn run(db: &mut Db, command: Command) -> Frame {
-        let Outcome::Reply(frame) = db.execute(command, Instant::now());
-        frame
+        let (reply, mut answer) = oneshot::channel();
+        let timers = db.execute(1, command, reply, Instant::now());
+        assert_eq!(timers, TimerChanges::default());
+        answer.try_recv().expect("non-blocking commands reply at once")
     }
 
     fn get(db: &mut Db, key: &str) -> Frame {
