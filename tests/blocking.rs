@@ -255,6 +255,25 @@ async fn blpop_on_a_string_is_wrongtype() {
 }
 
 #[tokio::test]
+async fn a_timeout_of_years_blocks_and_the_db_keeps_working_d2k() {
+    // BUG-001: timeouts past DelayQueue's ~795-day limit used to kill the
+    // DB actor.
+    let addr = start().await;
+    let mut c = Client::connect(addr).await;
+    c.cmd(&["SET", "before", "ok"], "+OK\r\n").await;
+    let mut waiter = Client::connect(addr).await;
+    waiter.send(&["BLPOP", "k", "100000000"]).await; // ~3.2 years
+    waiter.expect_silence(SETTLE).await;
+    let mut huge = Client::connect(addr).await;
+    huge.send(&["BLPOP", "k", "9000000000000000"]).await; // Redis's range
+    huge.expect_silence(SETTLE).await;
+    c.cmd(&["GET", "before"], "$2\r\nok\r\n").await;
+    c.cmd(&["RPUSH", "k", "a", "b"], ":2\r\n").await;
+    waiter.expect(&popped("k", "a")).await;
+    huge.expect(&popped("k", "b")).await;
+}
+
+#[tokio::test]
 async fn argument_errors_s4_d2h() {
     let addr = start().await;
     let mut c = Client::connect(addr).await;

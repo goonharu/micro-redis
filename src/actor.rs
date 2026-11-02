@@ -8,6 +8,7 @@
 //! (D2c, D2e), as the core's [`TimerChanges`] direct.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use futures_util::StreamExt;
 use tokio::sync::{mpsc, oneshot};
@@ -78,18 +79,41 @@ async fn run(mut mailbox: mpsc::Receiver<Message>) {
     }
 }
 
+/// How far past its creation a `DelayQueue` may be used, and how far ahead
+/// of now a timer is scheduled (D2k). `DelayQueue` panics on a deadline more
+/// than 2^36 − 1 ms (~795 days) past its own clock. That clock only moves when
+/// a timer fires, so it can lag far behind now; it is never behind the
+/// queue's creation, though. With both limits at about half of 2^36 ms, every
+/// deadline handed to the queue stays below its limit.
+const TIMER_HORIZON: Duration = Duration::from_millis((1 << 35) - 1000);
+
+/// A client's live timer.
+#[derive(Debug)]
+struct Timer {
+    key: Key,
+    /// The real deadline; the queued one may be earlier (D2k).
+    deadline: Instant,
+}
+
 /// The actor's state: the core plus the timers of its blocked clients.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Shell {
     db: Db,
     timers: DelayQueue<ClientId>,
+    /// When `timers` was created (D2k).
+    timers_created: Instant,
     /// Each client's live timer. A client has at most one (D2a).
-    keys: HashMap<ClientId, Key>,
+    keys: HashMap<ClientId, Timer>,
 }
 
 impl Shell {
     fn new() -> Self {
-        Self::default()
+        Self {
+            db: Db::new(),
+            timers: DelayQueue::new(),
+            timers_created: Instant::now(),
+            keys: HashMap::new(),
+        }
     }
 
     fn handle(&mut self, message: Message) {
@@ -116,11 +140,20 @@ impl Shell {
         let client = expired.into_inner();
         // This key is spent: forget it, or a later stop would remove whatever
         // timer reuses its slot.
-        if self.keys.get(&client) == Some(&key) {
-            self.keys.remove(&client);
+        let live = match self.keys.get(&client) {
+            Some(timer) if timer.key == key => self.keys.remove(&client),
+            _ => None,
+        };
+        if self.db.time_out(client, fired_at) {
+            return;
         }
-        if !self.db.time_out(client, fired_at) {
-            debug!(client, "timer fired for a client no longer waiting");
+        match live {
+            // A capped timer fired before the real deadline: the core said
+            // "not yet", so wait for the rest (D2k).
+            Some(timer) if timer.deadline.into_std() > fired_at => {
+                self.start_timer(client, timer.deadline);
+            }
+            _ => debug!(client, "timer fired for a client no longer waiting"),
         }
     }
 
@@ -133,16 +166,42 @@ impl Shell {
         }
         if let Some((client, deadline)) = changes.start {
             self.stop_timer(client); // never two timers for one client
-            let key = self.timers.insert_at(client, Instant::from_std(deadline));
-            self.keys.insert(client, key);
+            self.start_timer(client, Instant::from_std(deadline));
         }
     }
 
+    /// Queue a timer for `deadline`, or for `TIMER_HORIZON` from now if that
+    /// is sooner; `expire` re-arms it until the real deadline (D2k).
+    fn start_timer(&mut self, client: ClientId, deadline: Instant) {
+        let now = Instant::now();
+        if now.duration_since(self.timers_created) >= TIMER_HORIZON {
+            self.renew_timers(now);
+        }
+        let key = self.timers.insert_at(client, capped(deadline, now));
+        self.keys.insert(client, Timer { key, deadline });
+    }
+
+    /// Move every live timer to a fresh `DelayQueue`, whose clock starts now
+    /// (D2k). Runs at most once per `TIMER_HORIZON` (~397 days).
+    fn renew_timers(&mut self, now: Instant) {
+        let mut fresh = DelayQueue::with_capacity(self.keys.len());
+        for (&client, timer) in &mut self.keys {
+            timer.key = fresh.insert_at(client, capped(timer.deadline, now));
+        }
+        self.timers = fresh;
+        self.timers_created = now;
+    }
+
     fn stop_timer(&mut self, client: ClientId) {
-        if let Some(key) = self.keys.remove(&client) {
-            self.timers.try_remove(&key);
+        if let Some(timer) = self.keys.remove(&client) {
+            self.timers.try_remove(&timer.key);
         }
     }
+}
+
+/// The time to queue a timer for: `deadline`, at most `TIMER_HORIZON` ahead.
+fn capped(deadline: Instant, now: Instant) -> Instant {
+    now.checked_add(TIMER_HORIZON).map_or(deadline, |limit| deadline.min(limit))
 }
 
 /// The current time for the core, read from tokio's clock so that tests can
@@ -252,8 +311,6 @@ mod tests {
 
     // --- Blocking through the shell. Time is paused (D5d). -----------------
 
-    use std::time::Duration;
-
     use crate::db::Side;
 
     fn ms(n: u64) -> Duration {
@@ -325,7 +382,7 @@ mod tests {
         let _old = request(&mut shell, 1, blpop("x", Some(ms(100))));
         let mut new = request(&mut shell, 1, blpop("y", Some(ms(500))));
         assert_eq!(shell.timers.len(), 1);
-        let deadline = shell.timers.deadline(&shell.keys[&1]);
+        let deadline = shell.timers.deadline(&shell.keys[&1].key);
         assert!(deadline >= t0 + ms(500) && deadline < t0 + ms(501), "the new deadline");
         fire_next_timer(&mut shell).await;
         assert!(t0.elapsed() >= ms(500), "the old 100 ms timer is gone");
@@ -365,6 +422,66 @@ mod tests {
         fire_next_timer(&mut shell).await;
         assert!(t1.elapsed() >= ms(1000));
         assert_eq!(other.try_recv(), Ok(Frame::NullArray));
+    }
+
+    // --- Timeouts beyond DelayQueue's limit (D2k, BUG-001). ---------------
+
+    const DAY: Duration = Duration::from_secs(86_400);
+
+    #[tokio::test(start_paused = true)]
+    async fn a_timeout_beyond_the_timer_limit_keeps_the_db_alive_d2k() {
+        // 1e8 s (~3.2 years) and Redis's largest accepted timeout (~9.2e15 s)
+        // are both past DelayQueue's ~795-day limit.
+        let db = spawn();
+        assert_eq!(call(&db, 9, set("before", "ok")).await, Some(Frame::Simple("OK".into())));
+        let a = submit(&db, 1, blpop("k", Some(Duration::from_secs(100_000_000)))).await.unwrap();
+        let _b = submit(&db, 2, blpop("k", Some(Duration::from_secs(9_200_000_000_000_000)))).await.unwrap();
+        assert_eq!(call(&db, 9, get("before")).await, Some(Frame::Bulk(b("ok"))));
+        assert_eq!(call(&db, 9, rpush("k", "v")).await, Some(Frame::Integer(1)));
+        assert_eq!(a.await, Ok(popped("k", "v")));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_capped_timer_is_rearmed_until_the_real_deadline_d2k() {
+        let mut shell = Shell::new();
+        let t0 = Instant::now();
+        let long = Duration::from_secs(1_000_000_000); // ~31.7 years
+        let mut answer = request(&mut shell, 1, blpop("k", Some(long)));
+        fire_next_timer(&mut shell).await;
+        assert_eq!(
+            answer.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty),
+            "an early (capped) fire must not time the client out"
+        );
+        assert_eq!(shell.timers.len(), 1, "re-armed for the remainder");
+        while shell.timers.len() == 1 {
+            fire_next_timer(&mut shell).await;
+        }
+        assert_eq!(answer.try_recv(), Ok(Frame::NullArray));
+        assert!(t0.elapsed() >= long);
+        assert!(shell.keys.is_empty() && shell.timers.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_busy_queue_that_never_fires_never_panics_d2k() {
+        // DelayQueue measures its limit from its own clock, which only moves
+        // when a timer fires. Clients that are always cancelled (or served)
+        // before their timeout keep it stuck while real time moves on.
+        let mut shell = Shell::new();
+        let mut previous = None;
+        let mut last = None;
+        for client in 1..=8 {
+            last = Some(request(&mut shell, client, blpop("k", Some(300 * DAY))));
+            if let Some(previous) = previous {
+                shell.handle(Message::Cancel(previous));
+            }
+            previous = Some(client);
+            tokio::time::advance(200 * DAY).await;
+        }
+        let t_last = Instant::now() - 200 * DAY;
+        fire_next_timer(&mut shell).await;
+        assert_eq!(last.unwrap().try_recv(), Ok(Frame::NullArray));
+        assert!(Instant::now() >= t_last + 300 * DAY);
     }
 
     #[tokio::test(start_paused = true)]
