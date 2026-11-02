@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use tokio::sync::{mpsc, oneshot};
 
-use crate::db::{Command, Db, Outcome};
+use crate::db::{ClientId, Command, Db};
 use crate::resp::Frame;
 
 /// Redis's default number of databases.
@@ -17,9 +17,10 @@ pub const NUM_DBS: usize = 16;
 /// flight, so this is a safety net rather than a working limit.
 const MAILBOX_CAPACITY: usize = 1024;
 
-/// A command plus the channel to answer on.
+/// A command, who sent it, and the channel to answer on.
 #[derive(Debug)]
 pub struct Request {
+    pub client: ClientId,
     pub command: Command,
     pub reply: oneshot::Sender<Frame>,
 }
@@ -41,22 +42,23 @@ pub fn spawn() -> DbHandle {
     tx
 }
 
-/// The actor loop: receive, call the sync core, send the reply (D5a).
+/// The actor loop: receive, call the sync core, which answers on the
+/// request's channel (D5a). Timers for blocked clients (`DelayQueue`, D2e)
+/// arrive with milestone 7; until then no connection sends a blocking
+/// command, so the core never asks for one.
 async fn run(mut mailbox: mpsc::Receiver<Request>) {
     let mut db = Db::new();
-    while let Some(request) = mailbox.recv().await {
-        let Outcome::Reply(frame) = db.execute(request.command, Instant::now());
-        // The client may have disconnected while waiting; nothing to undo
-        // for GET/SET/EXISTS.
-        let _ = request.reply.send(frame);
+    while let Some(Request { client, command, reply }) = mailbox.recv().await {
+        let _timers = db.execute(client, command, reply, Instant::now());
     }
 }
 
-/// Send `command` to `db` and wait for the reply. `None` means the actor is
-/// gone (it only stops if it panicked), which callers report as an error.
-pub async fn call(db: &DbHandle, command: Command) -> Option<Frame> {
+/// Send `command` from `client` to `db` and wait for the reply. `None` means
+/// the actor is gone (it only stops if it panicked), which callers report as
+/// an error.
+pub async fn call(db: &DbHandle, client: ClientId, command: Command) -> Option<Frame> {
     let (reply, answer) = oneshot::channel();
-    db.send(Request { command, reply }).await.ok()?;
+    db.send(Request { client, command, reply }).await.ok()?;
     answer.await.ok()
 }
 
@@ -78,28 +80,32 @@ mod tests {
         Command::Get { key: b(key) }
     }
 
+    async fn ask(db: &DbHandle, command: Command) -> Option<Frame> {
+        call(db, 1, command).await
+    }
+
     #[tokio::test]
     async fn actor_executes_commands_in_order() {
         let db = spawn();
-        assert_eq!(call(&db, set("k", "v")).await, Some(Frame::Simple("OK".into())));
-        assert_eq!(call(&db, get("k")).await, Some(Frame::Bulk(b("v"))));
+        assert_eq!(ask(&db, set("k", "v")).await, Some(Frame::Simple("OK".into())));
+        assert_eq!(ask(&db, get("k")).await, Some(Frame::Bulk(b("v"))));
     }
 
     #[tokio::test]
     async fn actors_do_not_share_data() {
         let dbs = spawn_all();
         assert_eq!(dbs.len(), NUM_DBS);
-        call(&dbs[0], set("k", "v")).await;
-        assert_eq!(call(&dbs[0], get("k")).await, Some(Frame::Bulk(b("v"))));
-        assert_eq!(call(&dbs[1], get("k")).await, Some(Frame::NullBulk));
+        ask(&dbs[0], set("k", "v")).await;
+        assert_eq!(ask(&dbs[0], get("k")).await, Some(Frame::Bulk(b("v"))));
+        assert_eq!(ask(&dbs[1], get("k")).await, Some(Frame::NullBulk));
     }
 
     #[tokio::test]
     async fn handles_to_the_same_actor_see_the_same_data() {
         let db = spawn();
         let other = db.clone();
-        call(&db, set("k", "v")).await;
-        assert_eq!(call(&other, get("k")).await, Some(Frame::Bulk(b("v"))));
+        ask(&db, set("k", "v")).await;
+        assert_eq!(ask(&other, get("k")).await, Some(Frame::Bulk(b("v"))));
     }
 
     #[tokio::test]
@@ -109,7 +115,7 @@ mod tests {
         for i in 0..100 {
             let db = db.clone();
             tasks.push(tokio::spawn(async move {
-                call(&db, set(&format!("k{i}"), "v")).await
+                ask(&db, set(&format!("k{i}"), "v")).await
             }));
         }
         for task in tasks {
@@ -117,7 +123,7 @@ mod tests {
         }
         let keys: Vec<Bytes> = (0..100).map(|i| b(&format!("k{i}"))).collect();
         assert_eq!(
-            call(&db, Command::Exists { keys }).await,
+            ask(&db, Command::Exists { keys }).await,
             Some(Frame::Integer(100))
         );
     }
@@ -126,6 +132,6 @@ mod tests {
     async fn call_to_a_stopped_actor_returns_none() {
         let (tx, rx) = mpsc::channel::<Request>(1);
         drop(rx);
-        assert_eq!(call(&tx, get("k")).await, None);
+        assert_eq!(ask(&tx, get("k")).await, None);
     }
 }
