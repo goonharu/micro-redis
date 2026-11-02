@@ -104,8 +104,11 @@ so behavior is predictable and testable.
   when the earliest passes, then removes the waiter and replies `*-1`. Timeout 0 = forever.
   *Why:* one authority decides both "served" and "timed out", so they cannot race;
   matches real Redis.
-  *Linearization:* a timeout fires only while the waiter is unserved, so all its keys are
-  empty at that instant; that instant is the linearization point.
+  *Linearization (corrected after the audit):* a timed-out call is linearized at the moment
+  the waiter registered. At that instant all its keys were missing (otherwise it would have
+  popped or answered WRONGTYPE), and the instant lies inside the call's interval. The timeout
+  instant itself is not always valid: a key may have been SET to a string meanwhile, and a
+  BLPOP there would answer WRONGTYPE (Redis also replies `*-1` in that case).
 
 - **D2d — Disconnects:** while blocked, the connection task also watches the socket;
   on EOF it sends Cancel(conn id) and the actor removes the waiter. If a PUSH reaches the
@@ -153,14 +156,20 @@ so behavior is predictable and testable.
   if the timer fires before the real deadline, the core's `time_out()` already returns
   "not yet", and the shell re-arms for the remainder. Exact Redis behavior, no panic.
   A test blocks with a timeout above the limit and checks the DB keeps working.
+  *Amendment (audit fix):* DelayQueue's limit is measured from its own internal clock, which
+  only advances when timers fire, so on a busy server even short timers could eventually
+  exceed it. Timers are therefore capped at ~397 days ahead, and every ~397 days all live
+  timers are moved into a fresh DelayQueue (`renew_timers`), so no timer is ever lost.
 - **D2l — Re-scan keys when serving (BUG-002):** a waiter's earlier keys can change type
   while it waits. When serving a waiter, the core re-runs that waiter's key scan in argument
   order, exactly as a fresh BLPOP would (D2g): if an earlier key now holds a non-list, the
   waiter gets `WRONGTYPE` and is removed, the element stays, and the next waiter is tried.
   This restores linearizability (a sequential BLPOP after the SET must answer WRONGTYPE).
   *When* the WRONGTYPE is sent must match real Redis 8 exactly — at the SET that changes the
-  type, or only at a later push — verified against a live Redis before implementing. If
-  Redis answers at SET time, D2b's "only pushes wake waiters" is amended accordingly.
+  type, or only at a later push — verified against a live Redis before implementing.
+  *Verified against Redis 8.10.2:* the SET wakes nobody; the WRONGTYPE arrives at the later
+  push, the element stays, and the next waiter is served in the same step; with no push, the
+  waiter times out with `*-1`. So D2b's "only pushes wake waiters" stands unchanged.
 
 ## D3: RESP parsing and input safety
 - **Status:** decided
