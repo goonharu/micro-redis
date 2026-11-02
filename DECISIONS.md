@@ -132,6 +132,24 @@ so behavior is predictable and testable.
   `unwrap`/`expect` outside tests (Lecture 1: must run indefinitely, the Internet is wild).
 - **D3e — Binary safety:** keys and values are `Bytes`, not `String`; command names
   matched case-insensitively as ASCII.
+- **D3f — Codec types:** Decoder `Item = Vec<Bytes>` (the command's arguments — the only
+  shape clients may send, enforced by the type); Encoder `Item = Frame`, an enum of all
+  RESP2 reply types (simple string, error, integer, bulk, null bulk `$-1`,
+  null array `*-1`, array).
+- **D3g — Errors:** error enum derived with `thiserror`, with two variants: `Protocol`
+  (sent as `-ERR Protocol error: …`, then close) and `Io` (required by tokio-util's
+  `Decoder`; just close). Protocol messages mirror real Redis: `invalid multibulk length`,
+  `invalid bulk length`, `expected '$', got '…'`; for input not starting with `*`
+  (inline commands, unsupported): `expected '*', got '…'`.
+- **D3h — Lint setup:** `unwrap_used` and `expect_used` set to `deny` under
+  `[lints.clippy]` in Cargo.toml; `clippy.toml` sets `allow-unwrap-in-tests` and
+  `allow-expect-in-tests`. If helpers in `tests/` still trip them, allow at the top of
+  those test files only.
+- **D3i — Request edge cases:** `$-1` inside a request → `Protocol error: invalid bulk
+  length` (as Redis). Empty arrays `*0` / `*-1` from a client are skipped silently —
+  no reply, connection continues (as Redis).
+- **D3j — No array pre-allocation:** never `Vec::with_capacity(declared_count)`; initial
+  capacity is capped small (e.g. 16) and grows as bulk strings actually arrive (D3c).
 - **Linearizability impact:** none. Parsing happens before a command reaches an actor.
 
 ## D4: Client handling
