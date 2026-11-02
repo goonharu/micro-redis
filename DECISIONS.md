@@ -159,6 +159,9 @@ so behavior is predictable and testable.
   arity, WRONGTYPE) keep the connection open.
 - **D3c — Limits:** never pre-allocate from a client-declared length; bulk strings
   ≤ 512 MB and arrays ≤ 1,048,576 elements (Redis defaults). Over the limit → protocol error.
+  *Addendum (M1):* a header line (`*<n>\r\n` / `$<n>\r\n`) may be at most 64 bytes; a
+  longer line, with or without CRLF, is a protocol error. A real header never needs more,
+  so this stops a client from growing the buffer with an endless header line.
 - **D3d — No panics:** the parser returns `Result` everywhere; Clippy denies
   `unwrap`/`expect` outside tests (Lecture 1: must run indefinitely, the Internet is wild).
 - **D3e — Binary safety:** keys and values are `Bytes`, not `String`; command names
