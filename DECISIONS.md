@@ -163,6 +163,38 @@ so behavior is predictable and testable.
   sent to the actor one at a time, in order; queued frames don't reach an actor until the
   blocking command has replied.
 
+## D5: Testing strategy
+- **Status:** decided
+- **D5a — Core + shell split:** each DB's logic lives in a synchronous `Db` core
+  (`execute(command, now) → outcome`) holding data, waiters, and all rules (WRONGTYPE,
+  FIFO serving, empty-list deletion, timeouts, restore-on-failed-send). The async actor is
+  a thin shell: receive message → call core → send replies → manage the `DelayQueue`.
+  *Why:* the trickiest logic (D2) becomes testable instantly and deterministically,
+  with no network, runtime, or real waiting.
+- **D5b — Test layers:** (1) codec unit tests — every RESP type, frames split at every
+  byte, garbage, oversized lengths (D3c); (2) core unit tests — every command rule and
+  edge case; (3) integration tests in `tests/` — real server on port 0 (OS picks a free
+  port, so tests run in parallel), driven by the `redis` crate and raw bytes: SELECT rules
+  (S1–S3), pipelining (S5), disconnect while blocked (D2d), client cap (D4a);
+  (4) concurrency tests — many clients at once, checked via recorded histories (D5c).
+- **D5c — Checking linearizability:** concurrent tests record Lecture 4–style histories
+  (client, invoke time, response time, arguments, result).
+  *Required:* invariant checks — conservation (every pushed element popped exactly once
+  or still present), real-time order (a BLPOP started after a completed push cannot time
+  out), FIFO fairness among waiters on a key.
+  *Bonus (extra challenge):* Stateright's linearizability tester against a sequential
+  model, on small randomized histories (checking is NP-complete), checked per DB
+  (valid by locality, D1).
+- **D5d — Time in tests:** time is a parameter of the core, so timeout tests take
+  microseconds; actor-level tests (no sockets) use paused tokio time (`start_paused = true`);
+  integration tests over real TCP use short real timeouts (0.1–0.5 s), since paused time
+  can auto-advance while tasks wait on I/O and fire spurious timeouts.
+- **D5e — Differential tests:** a few tests send identical commands to real Redis
+  (port 6380) and ours and compare replies, skipping deliberate spec differences.
+  Marked `#[ignore]` so plain `cargo test` needs no Redis install; run with
+  `cargo test -- --ignored`.
+- **Linearizability impact:** none directly; this is how linearizability is demonstrated.
+
 <!-- Template:
 ## D#: [title]
 - **Status:** decided / open
