@@ -1,7 +1,7 @@
 use bytes::{Buf, Bytes, BytesMut};
 use tokio_util::codec::Decoder;
 
-use super::{CodecError, MAX_ARRAY_LEN, MAX_BULK_LEN, RespCodec};
+use super::{CodecError, MAX_ARRAY_LEN, MAX_BULK_LEN, RespCodec, parse_integer};
 
 /// Initial capacity for the argument vector. Never derived from the
 /// client-declared count (D3j); the vector grows as bulk strings arrive.
@@ -34,7 +34,7 @@ impl Decoder for RespCodec {
                 let Some(line) = take_header(src, b'*', "invalid multibulk length")? else {
                     return Ok(None);
                 };
-                match parse_int(&line) {
+                match parse_integer(&line) {
                     // `*0` and `*-1` (and below) are skipped silently (D3i).
                     Some(n) if n <= 0 => {}
                     Some(n) if n as u64 <= MAX_ARRAY_LEN as u64 => {
@@ -51,7 +51,7 @@ impl Decoder for RespCodec {
                 let Some(line) = take_header(src, b'$', "invalid bulk length")? else {
                     return Ok(None);
                 };
-                match parse_int(&line) {
+                match parse_integer(&line) {
                     // Negative (`$-1`) is invalid inside a request (D3i).
                     Some(n) if n >= 0 && n as u64 <= MAX_BULK_LEN as u64 => {
                         st.bulk_len = Some(n as usize);
@@ -109,15 +109,6 @@ fn take_header(
     }
     let line = src.split_to(pos + 2).freeze();
     Ok(Some(line.slice(1..pos)))
-}
-
-/// Strict decimal parse: optional `-`, digits only (no `+`, no spaces).
-fn parse_int(digits: &[u8]) -> Option<i64> {
-    let s = std::str::from_utf8(digits).ok()?;
-    if s.starts_with('+') {
-        return None;
-    }
-    s.parse().ok()
 }
 
 #[cfg(test)]
@@ -275,6 +266,20 @@ mod tests {
         ] {
             assert_eq!(protocol_msg(input), "invalid bulk length", "{input:?}");
         }
+    }
+
+    #[test]
+    fn lengths_are_parsed_as_strictly_as_redis_d3k() {
+        // BUG-004: Redis's string2ll allows no leading zeros and no `-0`.
+        for input in [&b"*01\r\n$4\r\nPING\r\n"[..], b"*-0\r\n", b"*00\r\n", b"*-01\r\n"] {
+            assert_eq!(protocol_msg(input), "invalid multibulk length", "{input:?}");
+        }
+        for input in [&b"*1\r\n$04\r\nPING\r\n"[..], b"*1\r\n$-0\r\n\r\n", b"*1\r\n$00\r\n\r\n"] {
+            assert_eq!(protocol_msg(input), "invalid bulk length", "{input:?}");
+        }
+        // Plain zero and normal values still work.
+        assert_eq!(decode_all(b"*0\r\n*1\r\n$0\r\n\r\n").unwrap(), vec![vec![b("")]]);
+        assert_eq!(decode_all(b"*1\r\n$10\r\n0123456789\r\n").unwrap(), vec![vec![b("0123456789")]]);
     }
 
     #[test]
