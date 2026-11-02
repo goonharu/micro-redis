@@ -50,8 +50,11 @@ cargo build --release
 use `RUST_LOG=debug` for per-connection detail. Ctrl+C stops the server.
 
 Flags: `--port` (default 6379), `--bind` (default `127.0.0.1`). If a real
-Redis already uses port 6379, startup fails with "address already in use";
-pick another port with `--port`.
+Redis already uses port 6379, startup fails with "address already in use"
+when another program listens on the same address and port. On macOS, a server
+listening on all interfaces (e.g. a Redis started without a config file) does
+not block binding 127.0.0.1 on the same port, so stop any other Redis before
+running. Or pick another port with `--port`.
 
 **redis-cli examples** (server on port 7001):
 
@@ -156,8 +159,10 @@ Waiters live inside the same actor as the data, so *serving*, *timing out* and
   argument order, exactly like a fresh BLPOP. If an earlier key now holds a
   string, that waiter gets `WRONGTYPE` and is removed, the element stays, and
   the next waiter is tried. As in Redis 8 (checked against a live 8.10.2), the
-  `SET` itself wakes nobody; the `WRONGTYPE` arrives at the next push to one of
-  the waiter's keys.
+  `SET` itself wakes nobody. The waiter's keys are re-scanned in argument order
+  when a push would serve it: if a key *before* the pushed key now holds a
+  non-list, it gets `WRONGTYPE`; a push to a key before the string key serves
+  it normally.
 - **Invariant: no key ever has both waiters and elements.** A waiter is only
   registered on keys that are empty or missing. After a push, the actor serves
   waiters until the list is empty or no waiters remain, so after every step a
