@@ -132,8 +132,22 @@ so behavior is predictable and testable.
   running timer. Negative, out-of-range, and non-numeric timeouts are rejected with real
   Redis's exact error strings (verify against Redis). `0` = forever. As an unreachable
   safety net, the core treats a timeout whose deadline would overflow as forever.
+  *Addendum (M7):* parsed like Redis — seconds × 1000, rounded up to whole ms (0.0001 → 1 ms;
+  anything rounding to 0, including Redis's `-0.0001` quirk, means forever; `1e-400` → 1 ms).
+  Known differences, all at extremes, listed in the README: hex floats (`0x10`) are rejected
+  (Redis accepts them); `1e5000` gives "out of range" where Redis says "not a float"
+  (f64 vs C `long double`); our upper limit (~9.2e15 s) is fixed, while Redis's shrinks
+  slightly with uptime.
 - **D2i — Same client blocking twice:** the new wait replaces the old one (the old reply
   sender is dropped, nothing leaks). Not reachable through a connection; safety only.
+- **D2j — Disconnect window:** on disconnect while blocked, the connection first closes its
+  reply channel (any later send fails, so the actor restores the element, D2d), then checks
+  whether a reply arrived just before: if so it tries to write it (the client may only have
+  half-closed) and sends no Cancel; otherwise it sends Cancel. In the one remaining window —
+  element handed over, then the client vanishes before the write — the element goes with
+  that client. This is linearizable (an operation that never got a response may count as
+  having happened) and matches real Redis. D2d's guarantee still holds: an element is never
+  handed to a client already known to be gone.
 
 ## D3: RESP parsing and input safety
 - **Status:** decided
