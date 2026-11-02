@@ -255,6 +255,22 @@ async fn blpop_on_a_string_is_wrongtype() {
 }
 
 #[tokio::test]
+async fn a_waiter_whose_earlier_key_became_a_string_gets_wrongtype_d2l() {
+    // BUG-002, same replies as Redis 8.10.2: the SET wakes nobody, the push
+    // answers the waiter with WRONGTYPE, and the element stays.
+    let addr = start().await;
+    let mut waiter = Client::connect(addr).await;
+    let mut other = Client::connect(addr).await;
+    waiter.send(&["BLPOP", "wa", "wb", "3"]).await;
+    waiter.expect_silence(SETTLE).await;
+    other.cmd(&["SET", "wa", "str"], "+OK\r\n").await;
+    waiter.expect_silence(SETTLE).await;
+    other.cmd(&["RPUSH", "wb", "x"], ":1\r\n").await;
+    waiter.expect("-WRONGTYPE Operation against a key holding the wrong kind of value\r\n").await;
+    other.cmd(&["EXISTS", "wb"], ":1\r\n").await;
+}
+
+#[tokio::test]
 async fn a_timeout_of_years_blocks_and_the_db_keeps_working_d2k() {
     // BUG-001: timeouts past DelayQueue's ~795-day limit used to kill the
     // DB actor.
