@@ -90,3 +90,21 @@ pub fn log_listening(listener: &TcpListener) {
         Err(err) => warn!(%err, "listening (address unknown)"),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connection_ids_are_unique_and_increasing() {
+        let a = next_connection_id();
+        let b = next_connection_id();
+        let c = next_connection_id();
+        assert!(a < b && b < c);
+    }
+
+    #[test]
+    fn default_cap_is_redis_default() {
+        assert_eq!(ServerConfig::default().max_clients, 10_000);
+    }
+}
