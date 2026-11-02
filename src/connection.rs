@@ -5,7 +5,9 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
+use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
+use tokio::sync::oneshot;
 use tokio_util::codec::Framed;
 use tracing::{debug, error};
 
@@ -14,9 +16,12 @@ use crate::db::{ClientId, Command};
 use crate::resp::{CodecError, Frame, RespCodec};
 use crate::session::{Session, Step};
 
-/// Most frames held while a command is blocked (D4c). When full, the
-/// connection stops reading and TCP backpressure slows the client.
+/// Most commands held while a command is blocked (D4c). A client that sends
+/// more is disconnected (D4f), as Redis drops clients over its input limit.
 const MAX_QUEUED_WHILE_BLOCKED: usize = 1024;
+
+/// Read buffer for input that is only discarded (D4f).
+const DISCARD_BUFFER: usize = 4096;
 
 type Conn = Framed<TcpStream, RespCodec>;
 
@@ -28,7 +33,7 @@ type Input = Result<Vec<Bytes>, CodecError>;
 struct Pending {
     queue: VecDeque<Input>,
     /// False once a protocol error is queued: the byte stream cannot be
-    /// resynchronized (D3b), so nothing after it is read.
+    /// resynchronized (D3b), so nothing after it is parsed.
     readable: bool,
 }
 
@@ -97,26 +102,8 @@ async fn block(
     let Some(mut answer) = actor::submit(db, id, command).await else {
         return Some(actor_gone(id));
     };
-    loop {
-        let can_read = pending.readable && pending.queue.len() < MAX_QUEUED_WHILE_BLOCKED;
-        tokio::select! {
-            // A reply that is ready wins over new input.
-            biased;
-            reply = &mut answer => return Some(reply.unwrap_or_else(|_| actor_gone(id))),
-            input = conn.next(), if can_read => match input {
-                Some(Ok(args)) => pending.queue.push_back(Ok(args)),
-                Some(Err(err @ CodecError::Protocol(_))) => {
-                    // Answered when its turn comes, after the blocking reply.
-                    pending.queue.push_back(Err(err));
-                    pending.readable = false;
-                }
-                Some(Err(CodecError::Io(err))) => {
-                    debug!(id, %err, "read failed while blocked");
-                    break;
-                }
-                None => break, // EOF
-            },
-        }
+    if let Some(reply) = wait_for_reply(id, &mut answer, conn, pending).await {
+        return Some(reply);
     }
     // Disconnected. Close the reply channel first, so any send from now on
     // fails and the actor puts the element back (D2d)...
@@ -129,6 +116,59 @@ async fn block(
     }
     actor::cancel(db, id).await;
     None
+}
+
+/// Wait for a blocking command's reply while always watching the socket
+/// (D4f), so a disconnect is never missed. Returns the reply, or `None` if
+/// the client is gone or sent more than `MAX_QUEUED_WHILE_BLOCKED` commands.
+async fn wait_for_reply(
+    id: ClientId,
+    answer: &mut oneshot::Receiver<Frame>,
+    conn: &mut Conn,
+    pending: &mut Pending,
+) -> Option<Frame> {
+    // Queue commands that arrive meanwhile (D4c).
+    while pending.readable {
+        tokio::select! {
+            // A reply that is ready wins over new input.
+            biased;
+            reply = &mut *answer => return Some(reply.unwrap_or_else(|_| actor_gone(id))),
+            input = conn.next() => match input {
+                Some(Ok(_)) if pending.queue.len() >= MAX_QUEUED_WHILE_BLOCKED => {
+                    debug!(id, "too many commands while blocked; disconnecting");
+                    return None;
+                }
+                Some(Ok(args)) => pending.queue.push_back(Ok(args)),
+                Some(Err(err @ CodecError::Protocol(_))) => {
+                    // Answered when its turn comes, after the blocking reply.
+                    pending.queue.push_back(Err(err));
+                    pending.readable = false;
+                }
+                Some(Err(CodecError::Io(err))) => {
+                    debug!(id, %err, "read failed while blocked");
+                    return None;
+                }
+                None => return None, // EOF
+            },
+        }
+    }
+    // After a protocol error nothing more can be parsed, and the connection
+    // closes after the error reply. Keep reading, only to see the EOF (D4f).
+    let mut discard = [0u8; DISCARD_BUFFER];
+    loop {
+        tokio::select! {
+            biased;
+            reply = &mut *answer => return Some(reply.unwrap_or_else(|_| actor_gone(id))),
+            read = conn.get_mut().read(&mut discard) => match read {
+                Ok(0) => return None, // EOF
+                Ok(_) => {}
+                Err(err) => {
+                    debug!(id, %err, "read failed while blocked");
+                    return None;
+                }
+            },
+        }
+    }
 }
 
 fn actor_gone(id: ClientId) -> Frame {

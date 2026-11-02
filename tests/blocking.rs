@@ -230,6 +230,66 @@ async fn a_protocol_error_while_blocked_is_answered_in_order_then_closes() {
 }
 
 #[tokio::test]
+async fn a_blocked_client_that_sent_garbage_then_left_loses_no_element_d4f() {
+    // BUG-003: after a protocol error the connection stopped reading, so it
+    // never saw the EOF and the element was handed to a dead client.
+    let addr = start().await;
+    let mut gone = Client::connect(addr).await;
+    gone.send(&["BLPOP", "lost", "0"]).await;
+    sleep(SETTLE).await;
+    gone.0.write_all(b"!garbage\r\nmore garbage").await.unwrap();
+    sleep(SETTLE).await;
+    drop(gone);
+    sleep(SETTLE).await;
+    let mut pusher = Client::connect(addr).await;
+    pusher.cmd(&["RPUSH", "lost", "precious"], ":1\r\n").await;
+    pusher.cmd(&["EXISTS", "lost"], ":1\r\n").await;
+}
+
+/// Most commands a blocked client may send before it is disconnected (D4f).
+const MAX_QUEUED: usize = 1024;
+
+#[tokio::test]
+async fn more_than_1024_commands_while_blocked_disconnect_the_client_d4f() {
+    // BUG-003: with a full queue the connection stopped reading and never
+    // saw the EOF. Now the client is dropped, and the element stays.
+    let addr = start().await;
+    let mut flooder = Client::connect(addr).await;
+    let mut input = encode(&["BLPOP", "lost", "0"]);
+    for _ in 0..=MAX_QUEUED {
+        input.extend(encode(&["PING"]));
+    }
+    flooder.0.write_all(&input).await.unwrap();
+    // Closed with no reply (EOF, or a reset since input was left unread).
+    let mut buf = [0u8; 64];
+    let read = timeout(Duration::from_secs(5), flooder.0.read(&mut buf)).await;
+    match read.expect("timed out: the flooding client was not disconnected") {
+        Ok(0) | Err(_) => {}
+        Ok(n) => panic!("expected a close, got {:?}", String::from_utf8_lossy(&buf[..n])),
+    }
+    let mut pusher = Client::connect(addr).await;
+    pusher.cmd(&["RPUSH", "lost", "precious"], ":1\r\n").await;
+    pusher.cmd(&["EXISTS", "lost"], ":1\r\n").await;
+}
+
+#[tokio::test]
+async fn exactly_1024_commands_while_blocked_are_all_answered_d4f() {
+    let addr = start().await;
+    let mut waiter = Client::connect(addr).await;
+    let mut pusher = Client::connect(addr).await;
+    let mut input = encode(&["BLPOP", "k", "0"]);
+    for _ in 0..MAX_QUEUED {
+        input.extend(encode(&["PING"]));
+    }
+    waiter.0.write_all(&input).await.unwrap();
+    waiter.expect_silence(SETTLE).await;
+    pusher.cmd(&["RPUSH", "k", "v"], ":1\r\n").await;
+    let expected = popped("k", "v") + &"+PONG\r\n".repeat(MAX_QUEUED);
+    waiter.expect(&expected).await;
+    waiter.cmd(&["PING"], "+PONG\r\n").await;
+}
+
+#[tokio::test]
 async fn blocking_uses_the_selected_database() {
     let addr = start().await;
     let mut waiter = Client::connect(addr).await;
