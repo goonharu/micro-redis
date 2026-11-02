@@ -71,7 +71,7 @@ so behavior is predictable and testable.
   between request and reply. No command spans DBs, so by locality (Herlihy & Wing)
   the whole service is linearizable.
 - **Trade-off accepted:** More moving parts than B; BLPOP timeouts need care (see D2).
-- - **D1a — Mailbox:** bounded mpsc, capacity 1024. Idiomatic in tokio (backpressure).
+- **D1a — Mailbox:** bounded mpsc, capacity 1024. Idiomatic in tokio (backpressure).
   Each connection has at most one in-flight command (it awaits the reply before sending
   the next, even when pipelined), and blocked BLPOPs are stored in actor state, not the
   mailbox — so occupancy ≤ connected clients; the bound is a safety net.
@@ -133,6 +133,36 @@ so behavior is predictable and testable.
 - **D3e — Binary safety:** keys and values are `Bytes`, not `String`; command names
   matched case-insensitively as ASCII.
 - **Linearizability impact:** none. Parsing happens before a command reaches an actor.
+
+## D4: Client handling
+- **Status:** decided
+- **D4a — Accepting connections:** one tokio task per connection. Each connection gets a
+  unique id from a global `AtomicU64` counter (used as the waiter id in D2a/D2d).
+  Connection cap of 10,000 (Redis's default `maxclients`); over the cap, reply
+  `-ERR max number of clients reached` and close (Redis behavior, rather than silently
+  pausing accepts as the tokio mini-redis tutorial does). Accept errors (e.g. too many open
+  files; macOS often defaults to `ulimit -n` 256) are logged, the loop waits 100 ms, and
+  continues — a failed accept never stops the server.
+- **D4b — Per-connection state:** connection id; phase `Fresh` / `Active` (flips per S2);
+  the current DB actor's `Sender` (DB 0 at start). SELECT is handled entirely in the
+  connection task: check phase, validate 0–15, swap the `Sender`. No data lives in a
+  connection, so a dying connection loses nothing but its waiter (cleaned up by D2d).
+- **D4c — Input while blocked:** while waiting for a BLPOP/BRPOP reply, the connection
+  task also reads the socket so it can detect EOF (→ `Cancel`, D2d). Frames that arrive
+  meanwhile are queued (max 1024) and processed in order after the blocking reply (S5).
+  When the queue is full, the task stops reading; TCP backpressure slows the client.
+  While paused, disconnects are detected late, but D2d's failed-send path still prevents
+  element loss. A protocol error while blocked is queued as a marker in its position; when
+  reached, the error is sent and the connection closed, preserving reply order (real Redis
+  likewise ignores a blocked client's input until it is unblocked).
+- **D4d — Flags:** parsed with `clap`. `--port` (default 6379, per spec) and `--bind`
+  (default `127.0.0.1`, as real Redis; use `--bind 0.0.0.0` for multi-machine demos).
+- **D4e — Shutdown:** Ctrl+C terminates the process immediately. The spec requires no
+  persistence, so a graceful-shutdown path would protect nothing.
+- **Linearizability impact:** none beyond D1/D2. Commands from one connection are still
+  sent to the actor one at a time, in order; queued frames don't reach an actor until the
+  blocking command has replied.
+
 <!-- Template:
 ## D#: [title]
 - **Status:** decided / open
