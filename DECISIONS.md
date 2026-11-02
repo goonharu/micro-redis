@@ -195,6 +195,21 @@ so behavior is predictable and testable.
   `cargo test -- --ignored`.
 - **Linearizability impact:** none directly; this is how linearizability is demonstrated.
 
+## D6: Extra credit (crawler on Micro-Redis)
+- **Status:** decided (lowest priority)
+- **D6a — Priority:** optional and built last of all — only after the core passes its
+  tests, the README is written, and 1.0.0 is tagged. Never allowed to put the core at risk.
+- **D6b — Preparation (no extra work now):** the core is shaped so extra commands are
+  cheap to add later: the value type is an enum (`String` | `List`) that new types
+  (`Set`, `Hash`) can join; commands are dispatched from one table (name → arity →
+  handler), so a new command is one entry plus its core logic. Pipelining for the
+  `redis` crate's `MultiplexedConnection` is already supported (S5, D4c).
+- **D6c — Command list:** deferred. When/if we start, read the Mini 1 crawler to list
+  exactly which Redis commands it uses (and whether `crawl status -f` needs pub/sub or
+  can switch to polling).
+- **Linearizability impact:** any added command runs inside its DB's actor like the rest,
+  so D1's argument covers it unchanged.
+
 <!-- Template:
 ## D#: [title]
 - **Status:** decided / open
