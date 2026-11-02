@@ -210,6 +210,15 @@ so behavior is predictable and testable.
 - **Linearizability impact:** any added command runs inside its DB's actor like the rest,
   so D1's argument covers it unchanged.
 
+## D7: Workflow and tooling
+- **Status:** decided
+- **D7a — Branching:** managed by the Claude Code builder (each git command approved by
+  Goon): one branch per milestone from an up-to-date `main`; small Conventional Commits;
+  merge with `git merge --no-ff` once `cargo test` and `cargo clippy` pass; delete merged
+  branches; no force-pushes; graded version tagged `1.0.0` on `main`.
+- **D7b — Logging:** `tracing` + `tracing-subscriber` (tokio ecosystem standard; log levels,
+  quiet by default, verbose with `RUST_LOG=debug`), over plain `eprintln!`.
+
 <!-- Template:
 ## D#: [title]
 - **Status:** decided / open
