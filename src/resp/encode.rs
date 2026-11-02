@@ -14,7 +14,7 @@ impl Encoder<Frame> for RespCodec {
 
 fn write_frame(frame: &Frame, dst: &mut BytesMut) {
     match frame {
-        Frame::Simple(s) => write_line(b'+', s, dst),
+        Frame::Simple(s) => write_line(b'+', s.as_bytes(), dst),
         Frame::Error(s) => write_line(b'-', s, dst),
         Frame::Integer(n) => {
             dst.put_u8(b':');
@@ -43,9 +43,9 @@ fn write_frame(frame: &Frame, dst: &mut BytesMut) {
 
 /// Write a single-line frame. CR/LF inside the text would break framing, so
 /// they are replaced by spaces (as Redis does for error strings).
-fn write_line(prefix: u8, text: &str, dst: &mut BytesMut) {
+fn write_line(prefix: u8, text: &[u8], dst: &mut BytesMut) {
     dst.put_u8(prefix);
-    for &byte in text.as_bytes() {
+    for &byte in text {
         dst.put_u8(if byte == b'\r' || byte == b'\n' { b' ' } else { byte });
     }
     dst.extend_from_slice(b"\r\n");

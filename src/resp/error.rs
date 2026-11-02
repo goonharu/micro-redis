@@ -22,7 +22,7 @@ impl CodecError {
     /// The reply to send before closing, for a protocol error: `-ERR Protocol error: …`.
     pub fn to_frame(&self) -> Option<Frame> {
         match self {
-            Self::Protocol(_) => Some(Frame::Error(format!("ERR {self}"))),
+            Self::Protocol(_) => Some(Frame::Error(format!("ERR {self}").into())),
             Self::Io(_) => None,
         }
     }

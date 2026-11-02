@@ -122,7 +122,7 @@ mod tests {
     }
 
     fn err(msg: &str) -> Step {
-        Step::Reply(Frame::Error(msg.into()))
+        Step::Reply(Frame::Error(Bytes::copy_from_slice(msg.as_bytes())))
     }
 
     fn ok() -> Step {
