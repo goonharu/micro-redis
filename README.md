@@ -49,7 +49,9 @@ cargo build --release
 (`cargo run --release -- --port 7001` works too.) Logging is quiet by default;
 use `RUST_LOG=debug` for per-connection detail. Ctrl+C stops the server.
 
-Flags: `--port` (default 6379), `--bind` (default `127.0.0.1`).
+Flags: `--port` (default 6379), `--bind` (default `127.0.0.1`). If a real
+Redis already uses port 6379, startup fails with "address already in use";
+pick another port with `--port`.
 
 **redis-cli examples** (server on port 7001):
 
@@ -147,6 +149,15 @@ Waiters live inside the same actor as the data, so *serving*, *timing out* and
   Linearization within the step: the push, then each served BLPOP in FIFO order.
   Each served BLPOP was sent before the push executed and gets its reply after,
   so every point lies inside its own interval. Only pushes wake waiters.
+- **Re-scan when serving (D2l).** A point inside the interval is not enough:
+  the result must also be what a sequential BLPOP would return *at that
+  point*. A waiter's earlier keys can change while it waits (`SET` over a
+  missing key), so when the actor serves a waiter it re-runs the key scan in
+  argument order, exactly like a fresh BLPOP. If an earlier key now holds a
+  string, that waiter gets `WRONGTYPE` and is removed, the element stays, and
+  the next waiter is tried. As in Redis 8 (checked against a live 8.10.2), the
+  `SET` itself wakes nobody; the `WRONGTYPE` arrives at the next push to one of
+  the waiter's keys.
 - **Invariant: no key ever has both waiters and elements.** A waiter is only
   registered on keys that are empty or missing. After a push, the actor serves
   waiters until the list is empty or no waiters remain, so after every step a
@@ -155,14 +166,22 @@ Waiters live inside the same actor as the data, so *serving*, *timing out* and
   so restoring keeps the invariant. Popping the last element deletes the key,
   so empty lists never exist. The invariant is what makes a timeout sound
   (below) and is what the FIFO argument rests on.
-- **Timeouts are linearization points.** The actor tracks deadlines (a
-  `DelayQueue`); when one fires it removes the waiter and replies `nil`
-  (`*-1`). Because a timeout fires only while the waiter is unserved, and by
-  the invariant, all its keys are empty at that instant. That instant is the
-  linearization point of the "nothing available" result, and it lies inside the
-  call's interval. "Served" and "timed out" are decided by the same actor, so
-  they can't both happen. Consequence tested over TCP: a BLPOP started after an
-  acknowledged push can never time out while that element is still there.
+- **Timeouts.** The actor tracks deadlines (a `DelayQueue`); when one fires it
+  removes the waiter and replies `nil` (`*-1`). The linearization point of
+  that `nil` must be an instant, inside the call's interval, when all the
+  waiter's keys were empty or missing. The moment the waiter registered is
+  always one: its keys held no list then, and the call had started. (The
+  timeout instant itself is one only if no key was overwritten meanwhile: after
+  `BLPOP k 1` and then `SET k s`, `k` holds a string when the timer fires, and
+  a BLPOP there would answer `WRONGTYPE`. Redis also replies `nil` here.)
+  "Served" and "timed out" are decided by the same actor, so they can't both
+  happen. Consequence tested over TCP: a BLPOP started after an acknowledged
+  push can never time out while that element is still there.
+- **Very long timeouts (D2k).** `DelayQueue` panics on deadlines more than
+  ~795 days past its own clock. Timers are queued at most ~397 days ahead and
+  re-armed until the real deadline, and the queue is renewed every ~397 days, so
+  any timeout Redis accepts (up to ~9.2e15 s) blocks for that long without
+  harming the database.
 - **Eager cleanup.** A served, timed-out, or cancelled waiter is removed from
   all its (≤ 5) key queues and from the timer queue immediately, so nothing
   accumulates.
@@ -201,13 +220,16 @@ vanishing clients may lose at most one element each, and nothing else.
 - **Client cap (D4a).** 10,000 connections; beyond that the client gets
   `-ERR max number of clients reached` and is closed. A failed `accept` (e.g.
   out of file descriptors) is logged, waits 100 ms and the loop continues.
-- **Backpressure.** Actor mailboxes are bounded (1024). While a connection is
-  blocked, input that arrives is queued up to 1024 frames and processed in order
-  afterwards; when the queue is full the task stops reading and TCP
-  backpressure slows the client. Disconnects are noticed late while paused, but
-  the failed-send restore path still prevents element loss.
-- A protocol error that arrives while blocked is queued in its position, so
-  replies stay in order and the connection is closed only when it is reached.
+- **Input while blocked (D4c, D4f).** Actor mailboxes are bounded (1024).
+  While a connection is blocked, commands that arrive are queued and processed
+  in order afterwards. A blocked connection never stops watching its socket,
+  so a disconnect is always noticed and the element stays in the list (D2d):
+  - a client that queues more than 1024 commands while blocked is
+    disconnected, like Redis dropping clients over its input-buffer limit;
+  - a protocol error while blocked is queued in its position, so replies stay
+    in order and the connection is closed only when it is reached. Until then
+    the connection keeps reading and discards the bytes (they can't be
+    parsed), only to see the EOF.
 
 ## 6. Testing
 
@@ -227,7 +249,7 @@ Layers:
    parameter so no test really waits. Actor-level tests use paused tokio time.
 3. **Integration tests** (`tests/`) – a real server on port 0, driven with raw
    bytes: SELECT rules, pipelining, BLPOP/BRPOP over TCP, disconnect while
-   blocked, client cap.
+   blocked, client cap; plus the binary itself (`--version`, port in use).
 4. **Concurrency tests with recorded histories** (`tests/histories.rs`) – many
    clients run at once and each operation is recorded (client, invoke time,
    response time, arguments, result). Intervals are measured client-side, so

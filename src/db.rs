@@ -132,8 +132,9 @@ impl Db {
     /// deadline has passed, it gets `*-1` and is removed. Returns whether it
     /// timed out; a stale or early timer changes nothing.
     pub fn time_out(&mut self, client: ClientId, now: Instant) -> bool {
-        // Only an unserved waiter can time out, so all its keys are empty
-        // right now: this instant is its linearization point (D2c).
+        // Only an unserved waiter can time out. Its `nil` linearizes at an
+        // instant when all its keys were empty or missing: its registration
+        // always qualifies; this instant does only if no key was SET since.
         let due = self
             .waiters
             .get(&client)
