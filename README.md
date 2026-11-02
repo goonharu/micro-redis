@@ -134,9 +134,10 @@ reply, and each command is linearized individually.
 Waiters live inside the same actor as the data, so *serving*, *timing out* and
 *cancelling* are all decided by one sequential authority and cannot race.
 
-- **Immediate pop.** If, scanning keys in argument order, the first non-empty
-  list exists, the actor pops from it right away (linearization point: that
-  execution). The first non-list key met first gives `WRONGTYPE`.
+- **Immediate pop.** Keys are scanned in argument order; missing keys are
+  skipped. The first key holding a list is popped right away (linearization
+  point: that execution). If a key holding a string is reached first, the
+  reply is `WRONGTYPE`.
 - **Otherwise the client becomes a waiter**: it is added, in arrival order,
   to a FIFO queue for each of its keys.
 - **FIFO.** Waiters on a key are served in the order they blocked.
@@ -147,10 +148,13 @@ Waiters live inside the same actor as the data, so *serving*, *timing out* and
   Each served BLPOP was sent before the push executed and gets its reply after,
   so every point lies inside its own interval. Only pushes wake waiters.
 - **Invariant: no key ever has both waiters and elements.** A waiter is only
-  registered on keys that are empty (or missing), and every push drains
-  elements into waiters before the step ends. Popping the last element deletes
-  the key, so empty lists never exist. The invariant is what makes a timeout
-  sound (below) and is what the FIFO argument rests on.
+  registered on keys that are empty or missing. After a push, the actor serves
+  waiters until the list is empty or no waiters remain, so after every step a
+  key has elements or waiters, never both. A restored element (D2d) goes back
+  only after its dead waiter has been removed, and the next waiter is tried,
+  so restoring keeps the invariant. Popping the last element deletes the key,
+  so empty lists never exist. The invariant is what makes a timeout sound
+  (below) and is what the FIFO argument rests on.
 - **Timeouts are linearization points.** The actor tracks deadlines (a
   `DelayQueue`); when one fires it removes the waiter and replies `nil`
   (`*-1`). Because a timeout fires only while the waiter is unserved, and by
@@ -238,6 +242,14 @@ Layers:
 
    The checker has its own tests (it must flag a lost element, a duplicated
    element, and a timeout after an acknowledged push).
+
+**Mutation checks.** To confirm the tests catch real bugs, we deliberately broke
+the code and checked that tests failed: (M6) removing the put-back of
+undelivered elements, and serving the newest waiter first instead of the
+oldest, were both caught by the randomized simulation, and the second also
+failed 8 unit tests; (M7) applying timer `start` before `stop`, not removing a
+cancelled client's timer, and keeping a fired timer's key were each caught by a
+dedicated test. All mutations were reverted.
 
 `cargo test -- --ignored` currently runs nothing: the differential tests
 against real Redis (D5e) and a Stateright linearizability checker (D5c bonus)
