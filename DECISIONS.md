@@ -117,6 +117,23 @@ so behavior is predictable and testable.
 
 - **D2e — Timer structure:** `tokio_util::time::DelayQueue`. Supports removing a
   waiter's timer when it is served or cancelled, keeping removal eager (consistent with D2a).
+- **D2f — Reply ownership (refines D5a):** the `Db` core sends replies itself over the
+  oneshot channels, for immediate pops and served waiters alike, so that restoring an
+  element after a failed send happens in the same step. `oneshot::Sender::send` is a
+  plain synchronous call, so the core stays runtime-free and deterministic to test.
+  An immediate pop whose client is already gone puts the element back at the same end:
+  an operation whose caller never saw a reply may be treated as never having happened.
+- **D2g — Key handling:** keys are checked in argument order: the first non-empty list
+  is popped; the first existing non-list key → WRONGTYPE (so `BLPOP list str` pops,
+  `BLPOP missing str` errors), as in Redis. Repeated keys (`BLPOP k k k`) register the
+  waiter once and serve it once, as in Redis.
+- **D2h — Timeout parsing:** BLPOP/BRPOP argument parsing (S4 order: arity → key count →
+  timeout) is built in M7 together with the timers, so no client can block without a
+  running timer. Negative, out-of-range, and non-numeric timeouts are rejected with real
+  Redis's exact error strings (verify against Redis). `0` = forever. As an unreachable
+  safety net, the core treats a timeout whose deadline would overflow as forever.
+- **D2i — Same client blocking twice:** the new wait replaces the old one (the old reply
+  sender is dropped, nothing leaks). Not reachable through a connection; safety only.
 
 ## D3: RESP parsing and input safety
 - **Status:** decided
