@@ -11,6 +11,7 @@ use tokio::sync::Semaphore;
 use tokio_util::codec::Framed;
 use tracing::{debug, error, info, warn};
 
+use crate::actor::{self, DbHandle};
 use crate::connection;
 use crate::resp::{Frame, RespCodec};
 
@@ -45,6 +46,9 @@ pub(crate) fn next_connection_id() -> u64 {
 /// logged and retried after a short pause (D4a).
 pub async fn run(listener: TcpListener, config: ServerConfig) {
     let slots = Arc::new(Semaphore::new(config.max_clients));
+    // The 16 DB actors live as long as this loop (D1); connections get clones
+    // of the handles.
+    let dbs: Arc<[DbHandle]> = actor::spawn_all().into();
     loop {
         let (stream, peer) = match listener.accept().await {
             Ok(accepted) => accepted,
@@ -66,8 +70,9 @@ pub async fn run(listener: TcpListener, config: ServerConfig) {
 
         let id = next_connection_id();
         debug!(id, %peer, "connection accepted");
+        let dbs = Arc::clone(&dbs);
         tokio::spawn(async move {
-            connection::handle(id, stream).await;
+            connection::handle(id, stream, dbs).await;
             debug!(id, %peer, "connection closed");
             drop(permit);
         });
