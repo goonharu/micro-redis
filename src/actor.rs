@@ -1,13 +1,22 @@
 //! One actor task per database (D1): it exclusively owns a [`Db`] and handles
-//! its mailbox one request at a time, so each DB is linearizable with no
+//! its mailbox one message at a time, so each DB is linearizable with no
 //! locks. Connection tasks talk to it through an mpsc channel and get the
 //! answer on a oneshot channel.
+//!
+//! The actor is a thin shell around the sync core (D5a): it passes messages
+//! in, and keeps one `DelayQueue` timer per blocked client with a deadline
+//! (D2c, D2e), as the core's [`TimerChanges`] direct.
 
-use std::time::Instant;
+use std::collections::HashMap;
 
+use futures_util::StreamExt;
 use tokio::sync::{mpsc, oneshot};
+use tokio::time::Instant;
+use tokio_util::time::DelayQueue;
+use tokio_util::time::delay_queue::{Expired, Key};
+use tracing::debug;
 
-use crate::db::{ClientId, Command, Db};
+use crate::db::{ClientId, Command, Db, TimerChanges};
 use crate::resp::Frame;
 
 /// Redis's default number of databases.
@@ -25,9 +34,17 @@ pub struct Request {
     pub reply: oneshot::Sender<Frame>,
 }
 
+/// What a connection can tell a DB actor.
+#[derive(Debug)]
+pub enum Message {
+    Request(Request),
+    /// The client disconnected while blocked: drop its waiter (D2d).
+    Cancel(ClientId),
+}
+
 /// Handle to one DB actor. Cloning is cheap; SELECT swaps which one a
 /// connection holds (D1).
-pub type DbHandle = mpsc::Sender<Request>;
+pub type DbHandle = mpsc::Sender<Message>;
 
 /// Spawn the 16 DB actors, one per database index.
 pub fn spawn_all() -> Vec<DbHandle> {
@@ -42,24 +59,122 @@ pub fn spawn() -> DbHandle {
     tx
 }
 
-/// The actor loop: receive, call the sync core, which answers on the
-/// request's channel (D5a). Timers for blocked clients (`DelayQueue`, D2e)
-/// arrive with milestone 7; until then no connection sends a blocking
-/// command, so the core never asks for one.
-async fn run(mut mailbox: mpsc::Receiver<Request>) {
-    let mut db = Db::new();
-    while let Some(Request { client, command, reply }) = mailbox.recv().await {
-        let _timers = db.execute(client, command, reply, Instant::now());
+/// The actor loop: handle the next message or the next expired timer,
+/// whichever comes first, one at a time.
+async fn run(mut mailbox: mpsc::Receiver<Message>) {
+    let mut shell = Shell::new();
+    loop {
+        tokio::select! {
+            message = mailbox.recv() => match message {
+                Some(message) => shell.handle(message),
+                None => break, // every handle dropped
+            },
+            // An empty DelayQueue yields `None` at once; only poll it when
+            // it holds timers.
+            Some(expired) = shell.timers.next(), if !shell.timers.is_empty() => {
+                shell.expire(expired);
+            }
+        }
     }
+}
+
+/// The actor's state: the core plus the timers of its blocked clients.
+#[derive(Debug, Default)]
+struct Shell {
+    db: Db,
+    timers: DelayQueue<ClientId>,
+    /// Each client's live timer. A client has at most one (D2a).
+    keys: HashMap<ClientId, Key>,
+}
+
+impl Shell {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn handle(&mut self, message: Message) {
+        match message {
+            Message::Request(Request { client, command, reply }) => {
+                let changes = self.db.execute(client, command, reply, now());
+                self.apply(changes);
+            }
+            Message::Cancel(client) => {
+                // A late Cancel (already served or timed out) changes nothing.
+                if self.db.cancel(client) {
+                    self.stop_timer(client);
+                }
+            }
+        }
+    }
+
+    /// A timer fired: let the core time the client out (D2c).
+    fn expire(&mut self, expired: Expired<ClientId>) {
+        let key = expired.key();
+        // The queue rounds deadlines up, so it never fires early; using the
+        // deadline as a floor keeps the core's `deadline <= now` check true.
+        let fired_at = expired.deadline().max(Instant::now()).into_std();
+        let client = expired.into_inner();
+        // This key is spent: forget it, or a later stop would remove whatever
+        // timer reuses its slot.
+        if self.keys.get(&client) == Some(&key) {
+            self.keys.remove(&client);
+        }
+        if !self.db.time_out(client, fired_at) {
+            debug!(client, "timer fired for a client no longer waiting");
+        }
+    }
+
+    /// Follow the core's timer directions. Stops come first: when a client
+    /// blocks again (D2i) the same call stops its old timer and starts its
+    /// new one.
+    fn apply(&mut self, changes: TimerChanges) {
+        for client in changes.stop {
+            self.stop_timer(client);
+        }
+        if let Some((client, deadline)) = changes.start {
+            self.stop_timer(client); // never two timers for one client
+            let key = self.timers.insert_at(client, Instant::from_std(deadline));
+            self.keys.insert(client, key);
+        }
+    }
+
+    fn stop_timer(&mut self, client: ClientId) {
+        if let Some(key) = self.keys.remove(&client) {
+            self.timers.try_remove(&key);
+        }
+    }
+}
+
+/// The current time for the core, read from tokio's clock so that tests can
+/// pause it (D5d).
+fn now() -> std::time::Instant {
+    Instant::now().into_std()
 }
 
 /// Send `command` from `client` to `db` and wait for the reply. `None` means
 /// the actor is gone (it only stops if it panicked), which callers report as
 /// an error.
 pub async fn call(db: &DbHandle, client: ClientId, command: Command) -> Option<Frame> {
+    submit(db, client, command).await?.await.ok()
+}
+
+/// Send `command` and return the channel its reply will arrive on, without
+/// waiting for it. Used for blocking commands, so the connection can watch
+/// its socket meanwhile (D4c). `None` if the actor is gone.
+pub async fn submit(
+    db: &DbHandle,
+    client: ClientId,
+    command: Command,
+) -> Option<oneshot::Receiver<Frame>> {
     let (reply, answer) = oneshot::channel();
-    db.send(Request { client, command, reply }).await.ok()?;
-    answer.await.ok()
+    db.send(Message::Request(Request { client, command, reply })).await.ok()?;
+    Some(answer)
+}
+
+/// Tell `db` that `client` disconnected while blocked (D2d).
+pub async fn cancel(db: &DbHandle, client: ClientId) {
+    // If the actor is gone, so is the waiter.
+    let _ = db.send(Message::Cancel(client)).await;
 }
 
 #[cfg(test)]
@@ -130,8 +245,134 @@ mod tests {
 
     #[tokio::test]
     async fn call_to_a_stopped_actor_returns_none() {
-        let (tx, rx) = mpsc::channel::<Request>(1);
+        let (tx, rx) = mpsc::channel::<Message>(1);
         drop(rx);
         assert_eq!(ask(&tx, get("k")).await, None);
+    }
+
+    // --- Blocking through the shell. Time is paused (D5d). -----------------
+
+    use std::time::Duration;
+
+    use crate::db::Side;
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    fn blpop(key: &str, timeout: Option<Duration>) -> Command {
+        Command::BlockingPop { keys: vec![b(key)], side: Side::Left, timeout }
+    }
+
+    fn rpush(key: &str, value: &str) -> Command {
+        Command::Push { key: b(key), side: Side::Right, values: vec![b(value)] }
+    }
+
+    fn popped(key: &str, value: &str) -> Frame {
+        Frame::Array(vec![Frame::Bulk(b(key)), Frame::Bulk(b(value))])
+    }
+
+    /// Hand one request to a shell directly and return its reply channel.
+    fn request(shell: &mut Shell, client: ClientId, command: Command) -> oneshot::Receiver<Frame> {
+        let (reply, answer) = oneshot::channel();
+        shell.handle(Message::Request(Request { client, command, reply }));
+        answer
+    }
+
+    /// Wait (in paused time) for the next timer and let the shell handle it.
+    async fn fire_next_timer(shell: &mut Shell) {
+        let expired = shell.timers.next().await.expect("a timer is pending");
+        shell.expire(expired);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_blocked_client_times_out_at_its_deadline() {
+        let db = spawn();
+        let t0 = Instant::now();
+        let mut answer = submit(&db, 1, blpop("k", Some(ms(500)))).await.unwrap();
+        assert!(
+            tokio::time::timeout(ms(499), &mut answer).await.is_err(),
+            "no reply before the deadline"
+        );
+        assert_eq!(answer.await, Ok(Frame::NullArray));
+        assert!(t0.elapsed() >= ms(500));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_push_from_another_client_serves_a_blocked_one() {
+        let db = spawn();
+        let answer = submit(&db, 1, blpop("k", Some(ms(500)))).await.unwrap();
+        assert_eq!(call(&db, 2, rpush("k", "v")).await, Some(Frame::Integer(1)));
+        assert_eq!(answer.await, Ok(popped("k", "v")));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_client_gets_nothing_and_the_element_stays() {
+        let db = spawn();
+        let _answer = submit(&db, 1, blpop("k", None)).await.unwrap();
+        cancel(&db, 1).await;
+        assert_eq!(call(&db, 2, rpush("k", "v")).await, Some(Frame::Integer(1)));
+        assert_eq!(call(&db, 3, blpop("k", None)).await, Some(popped("k", "v")));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn trap_1_reblocking_stops_the_old_timer_before_starting_the_new_one() {
+        // D2i: one call both stops client 1's old timer and starts its new
+        // one. Applied in the wrong order, the new timer would be removed and
+        // the client would wait forever.
+        let mut shell = Shell::new();
+        let t0 = Instant::now();
+        let _old = request(&mut shell, 1, blpop("x", Some(ms(100))));
+        let mut new = request(&mut shell, 1, blpop("y", Some(ms(500))));
+        assert_eq!(shell.timers.len(), 1);
+        let deadline = shell.timers.deadline(&shell.keys[&1]);
+        assert!(deadline >= t0 + ms(500) && deadline < t0 + ms(501), "the new deadline");
+        fire_next_timer(&mut shell).await;
+        assert!(t0.elapsed() >= ms(500), "the old 100 ms timer is gone");
+        assert_eq!(new.try_recv(), Ok(Frame::NullArray));
+        assert!(shell.keys.is_empty() && shell.timers.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn trap_2_a_successful_cancel_removes_the_timer_too() {
+        let mut shell = Shell::new();
+        let _answer = request(&mut shell, 1, blpop("k", Some(ms(100))));
+        assert_eq!(shell.timers.len(), 1);
+        shell.handle(Message::Cancel(1));
+        assert!(shell.keys.is_empty(), "no key left for client 1");
+        assert!(shell.timers.is_empty(), "no timer left to fire");
+        // A late second Cancel is harmless.
+        shell.handle(Message::Cancel(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn trap_3_a_fired_timer_is_forgotten() {
+        // DelayQueue reuses a fired timer's slot. If client 1 kept its spent
+        // key, stopping "client 1's timer" later would remove client 2's.
+        let mut shell = Shell::new();
+        let mut first = request(&mut shell, 1, blpop("k", Some(ms(100))));
+        fire_next_timer(&mut shell).await;
+        assert_eq!(first.try_recv(), Ok(Frame::NullArray));
+        assert!(!shell.keys.contains_key(&1), "spent key forgotten");
+
+        let t1 = Instant::now();
+        let mut other = request(&mut shell, 2, blpop("other", Some(ms(1000))));
+        let mut again = request(&mut shell, 1, blpop("k", None)); // no timer
+        let mut pusher = request(&mut shell, 3, rpush("k", "v"));
+        assert_eq!(pusher.try_recv(), Ok(Frame::Integer(1)));
+        assert_eq!(again.try_recv(), Ok(popped("k", "v")));
+        assert_eq!(shell.timers.len(), 1, "client 2's timer survives");
+        fire_next_timer(&mut shell).await;
+        assert!(t1.elapsed() >= ms(1000));
+        assert_eq!(other.try_recv(), Ok(Frame::NullArray));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_served_client_leaves_no_timer_behind() {
+        let mut shell = Shell::new();
+        let mut answer = request(&mut shell, 1, blpop("k", Some(ms(100))));
+        request(&mut shell, 2, rpush("k", "v"));
+        assert_eq!(answer.try_recv(), Ok(popped("k", "v")));
+        assert!(shell.keys.is_empty() && shell.timers.is_empty());
     }
 }
