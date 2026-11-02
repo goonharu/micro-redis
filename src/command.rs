@@ -5,7 +5,7 @@
 
 use bytes::Bytes;
 
-use crate::db::Command;
+use crate::db::{Command, Side};
 use crate::resp::Frame;
 
 /// Longest slice of arguments echoed in an "unknown command" error.
@@ -31,7 +31,21 @@ const TABLE: &[(&str, Parser)] = &[
         [] => None,
         keys => Some(Command::Exists { keys: keys.to_vec() }),
     }),
+    ("LPUSH", |args| parse_push(args, Side::Left)),
+    ("RPUSH", |args| parse_push(args, Side::Right)),
 ];
+
+/// `LPUSH|RPUSH key value [value ...]`
+fn parse_push(args: &[Bytes], side: Side) -> Option<Command> {
+    match args {
+        [key, values @ ..] if !values.is_empty() => Some(Command::Push {
+            key: key.clone(),
+            side,
+            values: values.to_vec(),
+        }),
+        _ => None,
+    }
+}
 
 /// Turn a raw argument list into a command, or the error reply to send.
 pub fn parse(args: &[Bytes]) -> Result<Command, Frame> {
@@ -114,6 +128,26 @@ mod tests {
             parse(&args(&["EXISTS", "a", "b", "a"])),
             Ok(Command::Exists { keys: args(&["a", "b", "a"]) })
         );
+    }
+
+    #[test]
+    fn parses_pushes() {
+        assert_eq!(
+            parse(&args(&["LPUSH", "k", "a", "b"])),
+            Ok(Command::Push { key: Bytes::from_static(b"k"), side: Side::Left, values: args(&["a", "b"]) })
+        );
+        assert_eq!(
+            parse(&args(&["rpush", "k", "a"])),
+            Ok(Command::Push { key: Bytes::from_static(b"k"), side: Side::Right, values: args(&["a"]) })
+        );
+    }
+
+    #[test]
+    fn push_needs_a_key_and_at_least_one_value() {
+        assert_eq!(parse(&args(&["LPUSH"])), arity_err("lpush"));
+        assert_eq!(parse(&args(&["LPUSH", "k"])), arity_err("lpush"));
+        assert_eq!(parse(&args(&["RPUSH"])), arity_err("rpush"));
+        assert_eq!(parse(&args(&["RPUSH", "k"])), arity_err("rpush"));
     }
 
     #[test]

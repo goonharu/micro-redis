@@ -25,6 +25,16 @@ pub enum Command {
     Set { key: Bytes, value: Bytes },
     /// At least one key; a key listed twice counts twice (as Redis).
     Exists { keys: Vec<Bytes> },
+    /// LPUSH / RPUSH with at least one value.
+    Push { key: Bytes, side: Side, values: Vec<Bytes> },
+}
+
+/// Which end of a list a command works on. Shared by pushes now and by
+/// BLPOP / BRPOP later.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    Left,
+    Right,
 }
 
 /// What executing a command produced. An enum so milestone 6 can add
@@ -56,6 +66,7 @@ impl Db {
             Command::Get { key } => self.get(&key),
             Command::Set { key, value } => self.set(key, value),
             Command::Exists { keys } => self.exists(&keys),
+            Command::Push { key, side, values } => self.push(key, side, values),
         };
         Outcome::Reply(reply)
     }
@@ -77,6 +88,28 @@ impl Db {
     fn exists(&self, keys: &[Bytes]) -> Frame {
         let found = keys.iter().filter(|key| self.data.contains_key(*key)).count();
         Frame::Integer(i64::try_from(found).unwrap_or(i64::MAX))
+    }
+
+    /// LPUSH / RPUSH: create the list if the key is absent, error if it holds
+    /// a string. Values are pushed one at a time, so `LPUSH k a b c` leaves
+    /// `[c, b, a]`. The reply is the list length after the push (D2b).
+    fn push(&mut self, key: Bytes, side: Side, values: Vec<Bytes>) -> Frame {
+        // The parser guarantees at least one value; never create an empty
+        // list even if that is violated (empty lists must not exist, D2b).
+        if values.is_empty() {
+            return Frame::Error("ERR internal error: push without values".into());
+        }
+        let list = match self.data.entry(key).or_insert_with(|| Value::List(VecDeque::new())) {
+            Value::List(list) => list,
+            Value::String(_) => return Frame::Error(WRONGTYPE.into()),
+        };
+        for value in values {
+            match side {
+                Side::Left => list.push_front(value),
+                Side::Right => list.push_back(value),
+            }
+        }
+        Frame::Integer(i64::try_from(list.len()).unwrap_or(i64::MAX))
     }
 }
 
@@ -197,6 +230,107 @@ mod tests {
         db.data.insert(b("l"), Value::List(VecDeque::from([b("x")])));
         assert_eq!(set(&mut db, "l", "now a string"), ok());
         assert_eq!(get(&mut db, "l"), Frame::Bulk(b("now a string")));
+    }
+
+    fn push(db: &mut Db, side: Side, key: &str, values: &[&str]) -> Frame {
+        run(db, Command::Push { key: b(key), side, values: values.iter().map(|v| b(v)).collect() })
+    }
+
+    fn list_of(db: &Db, key: &str) -> Vec<Bytes> {
+        match db.data.get(&b(key)) {
+            Some(Value::List(list)) => list.iter().cloned().collect(),
+            other => panic!("expected a list, got {other:?}"),
+        }
+    }
+
+    fn bs(items: &[&str]) -> Vec<Bytes> {
+        items.iter().map(|s| b(s)).collect()
+    }
+
+    #[test]
+    fn push_creates_a_list_and_returns_its_length() {
+        let mut db = Db::new();
+        assert_eq!(push(&mut db, Side::Left, "l", &["a"]), Frame::Integer(1));
+        assert_eq!(push(&mut db, Side::Right, "l", &["b"]), Frame::Integer(2));
+        assert_eq!(list_of(&db, "l"), bs(&["a", "b"]));
+    }
+
+    #[test]
+    fn rpush_appends_in_argument_order() {
+        let mut db = Db::new();
+        assert_eq!(push(&mut db, Side::Right, "l", &["a", "b", "c"]), Frame::Integer(3));
+        assert_eq!(list_of(&db, "l"), bs(&["a", "b", "c"]));
+    }
+
+    #[test]
+    fn lpush_with_several_values_reverses_them() {
+        let mut db = Db::new();
+        assert_eq!(push(&mut db, Side::Left, "l", &["a", "b", "c"]), Frame::Integer(3));
+        assert_eq!(list_of(&db, "l"), bs(&["c", "b", "a"]));
+    }
+
+    #[test]
+    fn mixed_pushes_keep_the_ends_straight() {
+        let mut db = Db::new();
+        push(&mut db, Side::Right, "l", &["m"]);
+        push(&mut db, Side::Left, "l", &["l1", "l2"]);
+        push(&mut db, Side::Right, "l", &["r1", "r2"]);
+        assert_eq!(list_of(&db, "l"), bs(&["l2", "l1", "m", "r1", "r2"]));
+    }
+
+    #[test]
+    fn push_on_a_string_is_wrongtype_and_changes_nothing() {
+        let mut db = Db::new();
+        set(&mut db, "s", "v");
+        assert_eq!(push(&mut db, Side::Left, "s", &["x"]), Frame::Error(WRONGTYPE.into()));
+        assert_eq!(push(&mut db, Side::Right, "s", &["x", "y"]), Frame::Error(WRONGTYPE.into()));
+        assert_eq!(get(&mut db, "s"), Frame::Bulk(b("v")));
+    }
+
+    #[test]
+    fn get_on_a_pushed_list_is_wrongtype() {
+        let mut db = Db::new();
+        push(&mut db, Side::Right, "l", &["a"]);
+        assert_eq!(get(&mut db, "l"), Frame::Error(WRONGTYPE.into()));
+    }
+
+    #[test]
+    fn exists_sees_a_pushed_list() {
+        let mut db = Db::new();
+        push(&mut db, Side::Left, "l", &["a"]);
+        assert_eq!(exists(&mut db, &["l"]), Frame::Integer(1));
+    }
+
+    #[test]
+    fn set_over_a_pushed_list_turns_later_pushes_into_wrongtype() {
+        let mut db = Db::new();
+        push(&mut db, Side::Left, "k", &["a"]);
+        set(&mut db, "k", "s");
+        assert_eq!(push(&mut db, Side::Left, "k", &["a"]), Frame::Error(WRONGTYPE.into()));
+    }
+
+    #[test]
+    fn push_keeps_empty_and_binary_elements() {
+        let mut db = Db::new();
+        let weird = Bytes::from_static(b"\x00\r\n\xff");
+        run(&mut db, Command::Push { key: b("l"), side: Side::Right, values: vec![b(""), weird.clone()] });
+        assert_eq!(list_of(&db, "l"), vec![b(""), weird]);
+    }
+
+    #[test]
+    fn push_without_values_never_creates_an_empty_list() {
+        let mut db = Db::new();
+        assert!(matches!(push(&mut db, Side::Left, "l", &[]), Frame::Error(_)));
+        assert_eq!(exists(&mut db, &["l"]), Frame::Integer(0));
+    }
+
+    #[test]
+    fn lists_in_different_keys_are_independent() {
+        let mut db = Db::new();
+        push(&mut db, Side::Left, "a", &["1"]);
+        push(&mut db, Side::Left, "b", &["2"]);
+        assert_eq!(list_of(&db, "a"), bs(&["1"]));
+        assert_eq!(list_of(&db, "b"), bs(&["2"]));
     }
 
     #[test]
