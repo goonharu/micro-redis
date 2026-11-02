@@ -7,7 +7,7 @@ use bytes::Bytes;
 use crate::actor::NUM_DBS;
 use crate::command::{self, wrong_arity};
 use crate::db::Command;
-use crate::resp::Frame;
+use crate::resp::{self, Frame};
 
 /// Whether SELECT is still allowed (S2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,15 +102,11 @@ fn ping(args: &[Bytes]) -> Frame {
     }
 }
 
-/// Parse a DB index the way Redis does: a plain decimal integer
-/// (optional `-`, no `+`, no spaces), then a range check.
+/// Parse a DB index the way Redis does: a strict decimal integer (D3k),
+/// then a range check.
 fn parse_index(raw: &[u8]) -> Result<usize, &'static str> {
     const NOT_INT: &str = "ERR value is not an integer or out of range";
-    let text = std::str::from_utf8(raw).map_err(|_| NOT_INT)?;
-    if text.starts_with('+') {
-        return Err(NOT_INT);
-    }
-    let n: i64 = text.parse().map_err(|_| NOT_INT)?;
+    let n = resp::parse_integer(raw).ok_or(NOT_INT)?;
     usize::try_from(n)
         .ok()
         .filter(|&i| i < NUM_DBS)
@@ -126,7 +122,7 @@ mod tests {
     }
 
     fn err(msg: &str) -> Step {
-        Step::Reply(Frame::Error(msg.into()))
+        Step::Reply(Frame::Error(Bytes::copy_from_slice(msg.as_bytes())))
     }
 
     fn ok() -> Step {
@@ -220,7 +216,8 @@ mod tests {
     fn failed_select_non_integer_can_be_retried_s2() {
         let mut s = Session::new();
         let not_int = "ERR value is not an integer or out of range";
-        for bad in ["abc", "", "1.5", "+1", " 1", "1 ", "99999999999999999999"] {
+        // BUG-004: leading zeros and `-0` are rejected, as Redis's string2ll.
+        for bad in ["abc", "", "1.5", "+1", " 1", "1 ", "99999999999999999999", "007", "00", "-0", "01", "-01"] {
             assert_eq!(s.step(&args(&["SELECT", bad])), err(not_int), "{bad:?}");
         }
         assert_eq!(s.step(&args(&["SELECT", "1"])), ok());

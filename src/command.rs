@@ -10,7 +10,10 @@ use bytes::Bytes;
 use crate::db::{Command, Side};
 use crate::resp::Frame;
 
-/// Longest slice of arguments echoed in an "unknown command" error.
+/// Longest command name echoed in an "unknown command" error (Redis `%.128s`).
+const MAX_ECHOED_NAME_BYTES: usize = 128;
+
+/// Longest slice of arguments, quotes included, echoed in that error.
 const MAX_ECHOED_ARGS_BYTES: usize = 128;
 
 /// Most keys a BLPOP / BRPOP may name (spec, S4).
@@ -75,9 +78,9 @@ fn parse_blocking_pop(args: &[Bytes], side: Side, name: &str) -> Result<Command,
         return Err(Reject::Arity);
     }
     if keys.len() > MAX_BLOCKING_KEYS {
-        return Err(Reject::Reply(Frame::Error(format!(
-            "ERR too many keys for '{name}' command (max {MAX_BLOCKING_KEYS})"
-        ))));
+        return Err(Reject::Reply(Frame::Error(
+            format!("ERR too many keys for '{name}' command (max {MAX_BLOCKING_KEYS})").into(),
+        )));
     }
     let timeout = parse_timeout(timeout).map_err(|msg| Reject::Reply(Frame::Error(msg.into())))?;
     Ok(Command::BlockingPop { keys: keys.to_vec(), side, timeout })
@@ -144,27 +147,41 @@ pub fn parse(args: &[Bytes]) -> Result<Command, Frame> {
 }
 
 pub(crate) fn wrong_arity(command: &str) -> Frame {
-    Frame::Error(format!("ERR wrong number of arguments for '{command}' command"))
+    Frame::Error(format!("ERR wrong number of arguments for '{command}' command").into())
 }
 
-/// Redis 7 wording: `unknown command 'x', with args beginning with: 'a' 'b' `.
+/// Redis 8's error, byte for byte (D3k): `unknown command 'x'`, followed by
+/// `, with args beginning with: 'a' 'b' ` when there are args. As in Redis,
+/// the name and args are echoed raw and read as C strings (cut at a NUL
+/// byte); the name is capped at 128 bytes and the args share a 128-byte
+/// budget, quotes included. The encoder turns CR/LF into spaces, as Redis.
 pub(crate) fn unknown_command(name: &Bytes, args: &[Bytes]) -> Frame {
-    let mut echoed = String::new();
-    for arg in args {
-        let budget = MAX_ECHOED_ARGS_BYTES.saturating_sub(echoed.len());
-        if budget == 0 {
-            break;
+    let mut msg = b"ERR unknown command '".to_vec();
+    msg.extend_from_slice(c_str(name, MAX_ECHOED_NAME_BYTES));
+    msg.push(b'\'');
+    if !args.is_empty() {
+        msg.extend_from_slice(b", with args beginning with: ");
+        let mut echoed = 0;
+        for arg in args {
+            if echoed >= MAX_ECHOED_ARGS_BYTES {
+                break;
+            }
+            let shown = c_str(arg, MAX_ECHOED_ARGS_BYTES - echoed);
+            msg.push(b'\'');
+            msg.extend_from_slice(shown);
+            msg.extend_from_slice(b"' ");
+            echoed += shown.len() + 3;
         }
-        // Truncate first: an argument can be up to 512 MB (D3c).
-        let shown = &arg[..arg.len().min(budget)];
-        echoed.push('\'');
-        echoed.push_str(&String::from_utf8_lossy(shown));
-        echoed.push_str("' ");
     }
-    Frame::Error(format!(
-        "ERR unknown command '{}', with args beginning with: {echoed}",
-        String::from_utf8_lossy(name)
-    ))
+    Frame::Error(msg.into())
+}
+
+/// C's `%.*s`: `bytes` up to its first NUL, at most `max` bytes. Only the
+/// first `max` bytes are scanned; an argument can be up to 512 MB (D3c).
+fn c_str(bytes: &[u8], max: usize) -> &[u8] {
+    let head = &bytes[..bytes.len().min(max)];
+    let end = head.iter().position(|&b| b == 0).unwrap_or(head.len());
+    &head[..end]
 }
 
 #[cfg(test)]
@@ -176,9 +193,7 @@ mod tests {
     }
 
     fn arity_err(name: &str) -> Result<Command, Frame> {
-        Err(Frame::Error(format!(
-            "ERR wrong number of arguments for '{name}' command"
-        )))
+        Err(Frame::Error(format!("ERR wrong number of arguments for '{name}' command").into()))
     }
 
     #[test]
@@ -262,14 +277,19 @@ mod tests {
                 "ERR unknown command 'FOO', with args beginning with: 'a' 'b' ".into()
             ))
         );
-        assert_eq!(
-            parse(&args(&["FOO"])),
-            Err(Frame::Error("ERR unknown command 'FOO', with args beginning with: ".into()))
-        );
+        // Redis 8: no suffix without args (BUG-005).
+        assert_eq!(parse(&args(&["FOO"])), Err(Frame::Error("ERR unknown command 'FOO'".into())));
+    }
+
+    #[test]
+    fn unknown_command_name_is_capped_at_128_bytes() {
+        let name = Bytes::from(vec![b'x'; 10_000]);
+        let expected = format!("ERR unknown command '{}'", "x".repeat(128));
+        assert_eq!(parse(&[name]), Err(Frame::Error(expected.into())));
     }
 
     fn err(msg: &str) -> Result<Command, Frame> {
-        Err(Frame::Error(msg.into()))
+        Err(Frame::Error(Bytes::copy_from_slice(msg.as_bytes())))
     }
 
     fn bpop(side: Side, keys: &[&str], timeout: Option<Duration>) -> Result<Command, Frame> {

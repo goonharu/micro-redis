@@ -407,6 +407,67 @@ fn only_pushes_wake_waiters() {
 }
 
 // ---------------------------------------------------------------------------
+// Re-scanning a waiter's keys when serving it (D2l, BUG-002). Expected
+// replies were checked against Redis 8.10.2.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_waiter_whose_earlier_key_became_a_string_gets_wrongtype_at_the_push() {
+    let mut db = Db::new();
+    let t0 = Instant::now();
+    let (mut answer, _) = bpop(&mut db, 1, Side::Left, &["wa", "wb"], Some(ms(3000)), t0);
+    assert_eq!(set(&mut db, "wa", "str", t0), Frame::Simple("OK".into()));
+    assert_waiting(&mut answer); // the SET wakes nobody (D2b)
+    let (reply, timers) = push(&mut db, Side::Right, "wb", &["x"], t0);
+    assert_eq!(reply, Frame::Integer(1));
+    assert_eq!(reply_of(&mut answer), Frame::Error(WRONGTYPE.into()));
+    assert_eq!(timers, stopped(&[1]), "the waiter is removed");
+    assert_eq!(list_of(&db, "wb"), bs(&["x"]), "the element stays");
+    assert!(db.waiters.is_empty() && db.queues.is_empty());
+    check_invariants(&db);
+}
+
+#[test]
+fn after_a_wrongtype_waiter_the_next_waiter_is_served() {
+    let mut db = Db::new();
+    let t0 = Instant::now();
+    let (mut first, _) = bpop(&mut db, 1, Side::Left, &["wa", "wb"], None, t0);
+    let (mut second, _) = bpop(&mut db, 2, Side::Left, &["wb"], None, t0);
+    set(&mut db, "wa", "str", t0);
+    let (reply, timers) = push(&mut db, Side::Right, "wb", &["x"], t0);
+    assert_eq!(reply, Frame::Integer(1));
+    assert_eq!(reply_of(&mut first), Frame::Error(WRONGTYPE.into()));
+    assert_eq!(reply_of(&mut second), popped("wb", "x"));
+    assert_eq!(timers, stopped(&[1, 2]));
+    assert!(!db.data.contains_key(&b("wb")));
+    check_invariants(&db);
+}
+
+#[test]
+fn a_string_at_a_later_key_does_not_stop_serving_from_an_earlier_one() {
+    // Keys in argument order (D2g): the pushed key comes first, so it decides.
+    let mut db = Db::new();
+    let t0 = Instant::now();
+    let (mut answer, _) = bpop(&mut db, 1, Side::Left, &["wa", "wb"], None, t0);
+    set(&mut db, "wb", "str", t0);
+    push(&mut db, Side::Right, "wa", &["x"], t0);
+    assert_eq!(reply_of(&mut answer), popped("wa", "x"));
+    check_invariants(&db);
+}
+
+#[test]
+fn a_wrongtype_waiter_that_is_gone_loses_nothing() {
+    let mut db = Db::new();
+    let t0 = Instant::now();
+    drop(bpop(&mut db, 1, Side::Left, &["wa", "wb"], None, t0).0);
+    set(&mut db, "wa", "str", t0);
+    let (_, timers) = push(&mut db, Side::Right, "wb", &["x"], t0);
+    assert_eq!(timers, stopped(&[1]));
+    assert_eq!(list_of(&db, "wb"), bs(&["x"]));
+    check_invariants(&db);
+}
+
+// ---------------------------------------------------------------------------
 // Timeouts (D2c).
 // ---------------------------------------------------------------------------
 

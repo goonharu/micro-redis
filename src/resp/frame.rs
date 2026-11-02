@@ -5,8 +5,9 @@ use bytes::Bytes;
 pub enum Frame {
     /// `+OK\r\n`
     Simple(String),
-    /// `-ERR message\r\n` (the text includes the error prefix, e.g. `WRONGTYPE …`)
-    Error(String),
+    /// `-ERR message\r\n` (the text includes the error prefix, e.g. `WRONGTYPE …`).
+    /// Bytes, not a `String`: like Redis, some errors echo client input as is.
+    Error(Bytes),
     /// `:42\r\n`
     Integer(i64),
     /// `$3\r\nfoo\r\n`

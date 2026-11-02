@@ -132,8 +132,9 @@ impl Db {
     /// deadline has passed, it gets `*-1` and is removed. Returns whether it
     /// timed out; a stale or early timer changes nothing.
     pub fn time_out(&mut self, client: ClientId, now: Instant) -> bool {
-        // Only an unserved waiter can time out, so all its keys are empty
-        // right now: this instant is its linearization point (D2c).
+        // Only an unserved waiter can time out. Its `nil` linearizes at an
+        // instant when all its keys were empty or missing: its registration
+        // always qualifies; this instant does only if no key was SET since.
         let due = self
             .waiters
             .get(&client)
@@ -176,27 +177,35 @@ impl Db {
     }
 
     /// Serve `key`'s waiters in FIFO order while its list has elements
-    /// (D2b). A waiter whose client is gone gets nothing: the element goes
-    /// back to the same end and the next waiter is tried (D2d). Every waiter
-    /// handled here is removed; their ids are returned so their timers stop.
+    /// (D2b). Each waiter's keys are scanned again in argument order, as a
+    /// fresh BLPOP would (D2l): if an earlier key now holds a string, that
+    /// waiter gets WRONGTYPE and the element stays for the next one. A waiter
+    /// whose client is gone gets nothing: the element goes back to the same
+    /// end and the next waiter is tried (D2d). Every waiter handled here is
+    /// removed; their ids are returned so their timers stop.
     fn serve(&mut self, key: &Bytes) -> Vec<ClientId> {
         let mut removed = Vec::new();
         while let Some(client) = self.queues.get(key).and_then(|queue| queue.front().copied()) {
-            let Some(side) = self.waiters.get(&client).map(|waiter| waiter.side) else {
+            if !matches!(self.data.get(key), Some(Value::List(_))) {
+                break; // the list is empty (or no list at all)
+            }
+            let Some(waiter) = self.remove_waiter(client) else {
                 // Cannot happen (eager removal, D2a); drop a stale id defensively.
                 self.unqueue(client, key);
                 continue;
             };
-            let Some(value) = self.pop(key, side) else {
-                break; // the list is empty (or no list at all)
-            };
-            let Some(waiter) = self.remove_waiter(client) else {
-                self.restore(key, side, value);
-                break;
-            };
             removed.push(client);
-            if waiter.reply.send(popped_frame(key, &value)).is_err() {
-                self.restore(key, side, value);
+            // The first existing key decides (D2g). `key` holds a list, so
+            // the scan stops there at the latest.
+            let from = waiter.keys.iter().find(|k| self.data.contains_key(*k)).unwrap_or(key).clone();
+            let Some(value) = self.pop(&from, waiter.side) else {
+                // `from` holds a string. Nothing was handed out, so a failed
+                // send loses nothing.
+                let _ = waiter.reply.send(Frame::Error(WRONGTYPE.into()));
+                continue;
+            };
+            if waiter.reply.send(popped_frame(&from, &value)).is_err() {
+                self.restore(&from, waiter.side, value);
             }
         }
         removed

@@ -84,9 +84,79 @@ async fn pipelined_commands_reply_in_order() {
     c.write_all(&batch).await.unwrap();
     expect(
         &mut c,
-        b"+PONG\r\n$1\r\nx\r\n-ERR unknown command 'BAD', with args beginning with: \r\n+PONG\r\n",
+        b"+PONG\r\n$1\r\nx\r\n-ERR unknown command 'BAD'\r\n+PONG\r\n",
     )
     .await;
+}
+
+fn encode_raw(parts: &[&[u8]]) -> Vec<u8> {
+    let mut out = format!("*{}\r\n", parts.len()).into_bytes();
+    for part in parts {
+        out.extend_from_slice(format!("${}\r\n", part.len()).as_bytes());
+        out.extend_from_slice(part);
+        out.extend_from_slice(b"\r\n");
+    }
+    out
+}
+
+#[tokio::test]
+async fn unknown_command_error_is_byte_identical_to_redis_8_d3k() {
+    // BUG-005. Every expected reply below was recorded from Redis 8.10.2.
+    let x200 = vec![b'x'; 200];
+    let x128 = "x".repeat(128);
+    let y10k = vec![b'y'; 10_000];
+    let z10k = vec![b'z'; 10_000];
+    let y100 = vec![b'y'; 100];
+    let z100 = vec![b'z'; 100];
+    let cases: Vec<(Vec<&[u8]>, Vec<u8>)> = vec![
+        // No args: Redis 8 drops the "with args" suffix.
+        (vec![b"FOO"], b"-ERR unknown command 'FOO'\r\n".to_vec()),
+        (vec![b"FOO", b""], b"-ERR unknown command 'FOO', with args beginning with: '' \r\n".to_vec()),
+        // The name is capped at 128 bytes.
+        (vec![&x200], format!("-ERR unknown command '{x128}'\r\n").into_bytes()),
+        (
+            vec![&x200, b"a"],
+            format!("-ERR unknown command '{x128}', with args beginning with: 'a' \r\n").into_bytes(),
+        ),
+        // The args share one 128-byte budget, quotes included.
+        (
+            vec![b"FOO", &y10k, &z10k],
+            format!("-ERR unknown command 'FOO', with args beginning with: '{}' \r\n", "y".repeat(128))
+                .into_bytes(),
+        ),
+        (
+            vec![b"FOO", &y100, &z100],
+            format!(
+                "-ERR unknown command 'FOO', with args beginning with: '{}' '{}' \r\n",
+                "y".repeat(100),
+                "z".repeat(25)
+            )
+            .into_bytes(),
+        ),
+        // C strings: everything from a NUL byte on is cut.
+        (vec![b"ab\x00cd", b"z"], b"-ERR unknown command 'ab', with args beginning with: 'z' \r\n".to_vec()),
+        (
+            vec![b"FOO", b"a\x00b", b"c"],
+            b"-ERR unknown command 'FOO', with args beginning with: 'a' 'c' \r\n".to_vec(),
+        ),
+        // CR and LF become spaces.
+        (vec![b"a\r\nb", b"z"], b"-ERR unknown command 'a  b', with args beginning with: 'z' \r\n".to_vec()),
+        // Non-UTF-8 bytes are echoed as they are.
+        (
+            vec![b"\xff\xfe", b"\xff"],
+            b"-ERR unknown command '\xff\xfe', with args beginning with: '\xff' \r\n".to_vec(),
+        ),
+    ];
+    let addr = start(ServerConfig::default()).await;
+    let mut c = TcpStream::connect(addr).await.unwrap();
+    for (command, expected) in cases {
+        c.write_all(&encode_raw(&command)).await.unwrap();
+        let mut got = vec![0u8; expected.len()];
+        timeout(Duration::from_secs(5), c.read_exact(&mut got)).await.expect("timed out").unwrap();
+        assert_eq!(got, expected, "{}", String::from_utf8_lossy(&expected));
+    }
+    c.write_all(PING).await.unwrap();
+    expect(&mut c, b"+PONG\r\n").await;
 }
 
 #[tokio::test]
